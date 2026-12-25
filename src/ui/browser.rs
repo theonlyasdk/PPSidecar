@@ -114,7 +114,7 @@ pub fn view(s: &AppState, p: Paint) -> El {
             let b = ((y + h) * scale).round() as i32;
             let bounds = (l, t, r.max(l + 1), b.max(t + 1));
             s.browser_rect_px.set(bounds);
-            let vis = s.route == crate::state::Route::Browser && !s.collapsed_ui;
+            let vis = s.webview_should_be_visible();
             s.webview.set_bounds_and_visible(bounds, vis);
             tx.live_only();
         })

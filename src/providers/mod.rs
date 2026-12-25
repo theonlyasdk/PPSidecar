@@ -187,6 +187,51 @@ pub fn is_challenge(status: u16, body: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// Fetches `(status, body)` with short retry + backoff on transient errors (timeouts / 5xx).
+pub async fn get_text_with_retry(
+    client: &Client,
+    url: &str,
+    user_agent: &str,
+    accept: &str,
+) -> Result<(u16, String), String> {
+    let delays_ms = [0u64, 350, 900];
+    let mut last_err = String::new();
+    for (idx, delay) in delays_ms.iter().enumerate() {
+        if *delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(*delay)).await;
+        }
+        let resp = client
+            .get(url)
+            .header("User-Agent", user_agent)
+            .header("Accept", accept)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .timeout(std::time::Duration::from_secs(9))
+            .send()
+            .await;
+        match resp {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                match r.text().await {
+                    Ok(body) => {
+                        if matches!(status, 500 | 502 | 504) && idx + 1 < delays_ms.len() {
+                            last_err = format!("HTTP {status}");
+                            continue;
+                        }
+                        return Ok((status, body));
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(last_err)
+}
+
 pub fn score_item(item: &MediaItem, query: &str) -> u32 {
     let mut s: i32 = 45;
     if matches!(item.source.as_str(), "bing" | "tenor" | "giphy") {
@@ -267,6 +312,7 @@ pub async fn search_all(
     query: &str,
     mode: SearchMode,
     enabled_providers: &[String],
+    page: u32,
 ) -> SearchResponse {
     let q = query.trim();
     if q.is_empty() || enabled_providers.is_empty() {
@@ -284,14 +330,14 @@ pub async fn search_all(
         SearchMode::Gifs => {
             let (tenor, giphy, bing) = tokio::join!(
                 async {
-                    if enabled.contains("tenor") {
+                    if enabled.contains("tenor") && page == 0 {
                         Some(tenor::search(client, q).await)
                     } else {
                         None
                     }
                 },
                 async {
-                    if enabled.contains("giphy") {
+                    if enabled.contains("giphy") && page == 0 {
                         Some(giphy::search(client, q).await)
                     } else {
                         None
@@ -299,7 +345,7 @@ pub async fn search_all(
                 },
                 async {
                     if enabled.contains("bing") {
-                        Some(bing::search(client, q, true).await)
+                        Some(bing::search(client, q, true, page).await)
                     } else {
                         None
                     }
@@ -321,21 +367,21 @@ pub async fn search_all(
             let (bing, openverse, wikimedia) = tokio::join!(
                 async {
                     if enabled.contains("bing") {
-                        Some(bing::search(client, q, false).await)
+                        Some(bing::search(client, q, false, page).await)
                     } else {
                         None
                     }
                 },
                 async {
                     if enabled.contains("openverse") {
-                        Some(openverse::search(client, q).await)
+                        Some(openverse::search(client, q, page).await)
                     } else {
                         None
                     }
                 },
                 async {
                     if enabled.contains("wikimedia") {
-                        Some(wikimedia::search(client, q).await)
+                        Some(wikimedia::search(client, q, page).await)
                     } else {
                         None
                     }

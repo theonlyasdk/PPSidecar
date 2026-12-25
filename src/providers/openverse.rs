@@ -1,10 +1,10 @@
 use super::{
-    CacheState, MediaItem, infer_alpha_hint, infer_format, is_challenge, make_id,
+    CacheState, MediaItem, get_text_with_retry, infer_alpha_hint, infer_format, is_challenge,
+    make_id,
 };
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::time::Duration;
 
 #[derive(Deserialize)]
 struct OpenverseResp {
@@ -23,21 +23,18 @@ struct OpenverseItem {
     filetype: Option<String>,
 }
 
-pub async fn search(client: &Client, query: &str) -> Result<(Vec<MediaItem>, bool), String> {
+pub async fn search(
+    client: &Client,
+    query: &str,
+    page: u32,
+) -> Result<(Vec<MediaItem>, bool), String> {
+    let api_page = page.saturating_add(1);
     let url = format!(
-        "https://api.openverse.org/v1/images/?q={}&page_size=20&mature=false",
+        "https://api.openverse.org/v1/images/?q={}&page={api_page}&page_size=20&mature=false",
         urlencoding::encode(query)
     );
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "PPSidecar/0.3.0")
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(9))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let status = resp.status().as_u16();
-    let body = resp.text().await.map_err(|e| e.to_string())?;
+    let (status, body) =
+        get_text_with_retry(client, &url, "PPSidecar/0.3.0", "application/json").await?;
     if is_challenge(status, &body) {
         return Ok((vec![], true));
     }

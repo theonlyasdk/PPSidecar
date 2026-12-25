@@ -84,8 +84,9 @@ impl AspectFilter {
         if self == Self::Any {
             return true;
         }
+        // Keep items whose dimensions are still being sniffed from downloaded headers.
         if item.width == 0 || item.height == 0 {
-            return false;
+            return true;
         }
         let ratio = (item.width as f64) / (item.height as f64);
         let target = match self {
@@ -176,11 +177,16 @@ pub struct AppState {
     pub active_source_filter: Option<String>,
 
     pub searching: bool,
+    pub loading_more: bool,
+    pub has_more: bool,
+    pub search_page: u32,
     pub search_seq: u64,
     pub last_searched_query: String,
     pub results: Vec<MediaItem>,
     pub statuses: Vec<ProviderStatus>,
     pub selected_id: Option<String>,
+    pub active_search_task: Option<tokio::task::AbortHandle>,
+    pub active_thumb_tasks: Vec<tokio::task::AbortHandle>,
 
     pub thumbs: HashMap<String, Image>,
     pub thumb_anims: HashMap<String, AnimationControl>,
@@ -278,11 +284,16 @@ impl AppState {
             alpha_only: false,
             active_source_filter: None,
             searching: false,
+            loading_more: false,
+            has_more: false,
+            search_page: 0,
             search_seq: 0,
             last_searched_query: String::new(),
             results: Vec::new(),
             statuses: Vec::new(),
             selected_id: None,
+            active_search_task: None,
+            active_thumb_tasks: Vec::new(),
             thumbs: HashMap::new(),
             thumb_anims: HashMap::new(),
             thumb_loading: HashSet::new(),
@@ -347,6 +358,9 @@ impl AppState {
 
     pub fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.toast = Some((msg.into(), is_error, Instant::now()));
+        if self.route == Route::Browser {
+            self.webview.set_bounds_and_visible(self.browser_rect_px.get(), false);
+        }
     }
 
     pub fn save_config(&self) {
@@ -386,6 +400,7 @@ impl AppState {
         if self.search_mode == mode {
             return;
         }
+        self.cancel_active_media_tasks();
         self.search_mode = mode;
         self.active_source_filter = None;
         self.selected_id = None;
@@ -402,6 +417,25 @@ impl AppState {
         }
     }
 
+    pub fn cancel_active_media_tasks(&mut self) {
+        if let Some(h) = self.active_search_task.take() {
+            h.abort();
+        }
+        for h in self.active_thumb_tasks.drain(..) {
+            h.abort();
+        }
+        self.loading_more = false;
+    }
+
+    pub fn webview_should_be_visible(&self) -> bool {
+        self.route == Route::Browser
+            && !self.collapsed_ui
+            && self.open_overlay.is_none()
+            && self.pin_ctx_menu.is_none()
+            && self.toast.is_none()
+            && self.lightbox_id.is_none()
+    }
+
     pub fn set_ui_scale(&mut self, scale: f32) {
         let clamped = if scale.is_finite() {
             scale.clamp(0.75, 1.5)
@@ -414,7 +448,7 @@ impl AppState {
     }
 
     pub fn sync_webview(&mut self, should_show: bool) {
-        let visible = should_show && !self.collapsed_ui && self.route == Route::Browser;
+        let visible = should_show && self.webview_should_be_visible();
         if visible {
             if let Some(hwnd) = win32::find_self_window() {
                 let url = browser::normalize_url(&self.browser_url.text);
@@ -452,6 +486,8 @@ impl AppState {
         if q.is_empty() {
             return;
         }
+        // Actually abort any in-flight search & thumbnail HTTP requests from the prior query.
+        self.cancel_active_media_tasks();
         self.search_seq = self.search_seq.wrapping_add(1);
         let seq = self.search_seq;
         let mode = self.search_mode;
@@ -459,6 +495,9 @@ impl AppState {
         let override_root = self.config.override_root_opt().map(String::from);
 
         self.searching = true;
+        self.loading_more = false;
+        self.has_more = false;
+        self.search_page = 0;
         self.last_searched_query = q.clone();
         self.active_source_filter = None;
         self.selected_id = None;
@@ -477,8 +516,8 @@ impl AppState {
             return;
         };
         let http = self.http.clone();
-        self.tokio_rt.spawn(async move {
-            let mut resp = providers::search_all(&http, &q, mode, &enabled).await;
+        let jh = self.tokio_rt.spawn(async move {
+            let mut resp = providers::search_all(&http, &q, mode, &enabled, 0).await;
             let urls: Vec<String> = resp.results.iter().map(|it| it.full_url.clone()).collect();
             let cached_map =
                 cache::lookup_many(mode.sub_module(), &urls, override_root.as_deref()).await;
@@ -493,6 +532,8 @@ impl AppState {
                     return false;
                 }
                 s.searching = false;
+                s.active_search_task = None;
+                s.has_more = !resp.results.is_empty();
                 s.results = resp.results;
                 s.statuses = resp.statuses;
                 s.prefetch_visible_thumbs_and_cache();
@@ -500,6 +541,65 @@ impl AppState {
                 true
             });
         });
+        self.active_search_task = Some(jh.abort_handle());
+    }
+
+    pub fn load_more_results(&mut self) {
+        if self.searching || self.loading_more || !self.has_more {
+            return;
+        }
+        let q = self.last_searched_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let next_page = self.search_page.saturating_add(1);
+        let seq = self.search_seq;
+        let mode = self.search_mode;
+        let enabled = self.config.enabled_list(mode);
+        let override_root = self.config.override_root_opt().map(String::from);
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.loading_more = true;
+        let http = self.http.clone();
+        let jh = self.tokio_rt.spawn(async move {
+            let mut resp = providers::search_all(&http, &q, mode, &enabled, next_page).await;
+            let urls: Vec<String> = resp.results.iter().map(|it| it.full_url.clone()).collect();
+            let cached_map =
+                cache::lookup_many(mode.sub_module(), &urls, override_root.as_deref()).await;
+            for item in &mut resp.results {
+                if let Some(path) = cached_map.get(&item.full_url) {
+                    item.cache_state = CacheState::Cached;
+                    item.cached_path = Some(path.clone());
+                }
+            }
+            handle.update_if(move |s, _| {
+                if s.search_seq != seq {
+                    return false;
+                }
+                s.loading_more = false;
+                s.active_search_task = None;
+                s.search_page = next_page;
+                let existing: HashSet<String> = s
+                    .results
+                    .iter()
+                    .map(|it| it.id.clone())
+                    .collect();
+                let mut added = 0usize;
+                for it in resp.results {
+                    if !existing.contains(&it.id) {
+                        s.results.push(it);
+                        added += 1;
+                    }
+                }
+                s.has_more = added > 0;
+                if added > 0 {
+                    s.prefetch_visible_thumbs_and_cache();
+                }
+                true
+            });
+        });
+        self.active_search_task = Some(jh.abort_handle());
     }
 
     pub fn prefetch_visible_thumbs_and_cache(&mut self) {
@@ -511,7 +611,8 @@ impl AppState {
                 self.image_cache = Some(ImageCache::new(w.clone()));
             }
         }
-        let max_fetch = 60usize;
+        let seq = self.search_seq;
+        let max_fetch = self.results.len().min(120);
         let to_load: Vec<(String, String, bool)> = self
             .results
             .iter()
@@ -531,15 +632,27 @@ impl AppState {
             self.thumb_loading.insert(id.clone());
             let http = self.http.clone();
             let h = handle.clone();
-            self.tokio_rt.spawn(async move {
+            let jh = self.tokio_rt.spawn(async move {
                 let res = cache::fetch_image_bytes(&http, &thumb_url, 8 * 1024 * 1024).await;
                 h.update_if(move |s, _| {
+                    if s.search_seq != seq {
+                        return false;
+                    }
                     s.thumb_loading.remove(&id);
                     match res {
                         Ok((bytes, _, _)) => {
                             if cache::sniff_real_image(&bytes).is_none() {
                                 s.thumb_failed.insert(id);
                                 return true;
+                            }
+                            // Backfill missing dimensions (e.g. Tenor/Giphy GIFs) from real header bytes.
+                            if let Some((dw, dh)) = cache::sniff_image_dimensions(&bytes) {
+                                if let Some(item) = s.results.iter_mut().find(|it| it.id == id) {
+                                    if item.width == 0 || item.height == 0 {
+                                        item.width = dw;
+                                        item.height = dh;
+                                    }
+                                }
                             }
                             if let Some(ic) = &s.image_cache {
                                 let arc_bytes: Arc<[u8]> = bytes.into();
@@ -565,6 +678,7 @@ impl AppState {
                     }
                 });
             });
+            self.active_thumb_tasks.push(jh.abort_handle());
         }
     }
 
@@ -693,6 +807,7 @@ impl AppState {
             source: item.source,
             query: self.last_searched_query.clone(),
             override_root: self.config.override_root_opt().map(String::from),
+            max_cache_bytes: self.config.max_cache_mb.saturating_mul(1024 * 1024),
         };
 
         let Some(handle) = self.app_handle.clone() else {
@@ -942,6 +1057,29 @@ impl AppState {
         self.save_config();
     }
 
+    pub fn set_max_cache_mb(&mut self, mb: u64) {
+        let clamped = mb.clamp(50, 10_240);
+        self.config.max_cache_mb = clamped;
+        self.save_config();
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let override_root = self.config.override_root_opt().map(String::from);
+        let max_bytes = clamped.saturating_mul(1024 * 1024);
+        self.tokio_rt.spawn(async move {
+            cache::prune_lru("ImageGetter", override_root.as_deref(), max_bytes).await;
+            cache::prune_lru("GifFinder", override_root.as_deref(), max_bytes).await;
+            cache::prune_lru("BrowserDrops", override_root.as_deref(), max_bytes).await;
+            let imgs = cache::stats("ImageGetter", override_root.as_deref()).await;
+            let gifs = cache::stats("GifFinder", override_root.as_deref()).await;
+            handle.update_if(move |s, _| {
+                s.cache_stats_images = imgs;
+                s.cache_stats_gifs = gifs;
+                true
+            });
+        });
+    }
+
     pub fn apply_override_root_autosave(&mut self) {
         let raw = self.override_root_edit.text.trim().to_string();
         let default_root = cache::app_data_root(None).to_string_lossy().to_string();
@@ -1034,7 +1172,9 @@ impl AppState {
                         };
                         if total == 0 {
                             let msg = if skipped_v20 > 0 {
-                                format!("No importable cookies — {skipped_v20} are v20 app-bound encrypted")
+                                format!(
+                                    "Skipped {skipped_v20} v20 app-bound cookies — try Firefox/Waterfox/Cromite or Import file"
+                                )
                             } else {
                                 format!("No cookies found in {}", out.browser_label)
                             };
@@ -1073,6 +1213,53 @@ impl AppState {
                 true
             });
         });
+    }
+
+    pub fn import_cookies_from_file(&mut self) {
+        if self.cookie_import_busy {
+            return;
+        }
+        let owner = win32::find_self_window();
+        let Some(path) = win32::pick_cookies_txt_file(owner) else {
+            return;
+        };
+        match browser::cookies::import_from_netscape_file(&path) {
+            Ok(out) => {
+                let total = out.cookies.len();
+                if total == 0 {
+                    let msg = format!("No cookies found in {}", out.browser_label);
+                    self.cookie_status = Some(msg.clone());
+                    self.show_toast(msg, true);
+                    return;
+                }
+                if self.webview.is_ready() {
+                    match self.webview.inject_cookies(&out.cookies) {
+                        Ok(n) => {
+                            let msg = format!("Imported {n} cookies from {}", out.browser_label);
+                            self.cookie_status = Some(msg.clone());
+                            self.show_toast(msg, false);
+                        }
+                        Err(e) => {
+                            self.cookie_status = Some(e.clone());
+                            self.show_toast(e, true);
+                        }
+                    }
+                } else {
+                    self.pending_cookies = out.cookies;
+                    if let Some(hwnd) = win32::find_self_window() {
+                        let url = browser::normalize_url(&self.browser_url.text);
+                        self.webview.ensure_init(hwnd, &url);
+                    }
+                    let msg = format!("Queued {total} cookies from {}", out.browser_label);
+                    self.cookie_status = Some(msg.clone());
+                    self.show_toast(msg, false);
+                }
+            }
+            Err(e) => {
+                self.cookie_status = Some(e.clone());
+                self.show_toast(e, true);
+            }
+        }
     }
 
     pub fn toggle_window_visibility(&mut self) {
@@ -1122,9 +1309,13 @@ impl AppState {
             changed = true;
         }
 
-        // Keep WebView2 bounds synchronized whenever layout/window size changed.
-        if self.route == Route::Browser && self.webview.current_bounds() != self.browser_rect_px.get() {
-            self.sync_webview(true);
+        // Keep WebView2 bounds and overlay-aware visibility synchronized.
+        if self.route == Route::Browser {
+            let want_vis = self.webview_should_be_visible();
+            if !want_vis || self.webview.current_bounds() != self.browser_rect_px.get() {
+                self.webview
+                    .set_bounds_and_visible(self.browser_rect_px.get(), want_vis);
+            }
         }
 
         for ev in self.webview.drain_events() {
@@ -1217,6 +1408,9 @@ impl AppState {
             self.open_overlay = None;
         } else {
             self.open_overlay = Some(key.to_string());
+        }
+        if self.route == Route::Browser {
+            self.sync_webview(true);
         }
     }
 

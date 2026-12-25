@@ -911,6 +911,64 @@ mod imp {
 
 pub use imp::*;
 
+/// Parses a standard Netscape `cookies.txt` export (including `#HttpOnly_` entries).
+pub fn parse_netscape_cookies(raw: &str) -> Vec<ImportedCookie> {
+    let mut cookies = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (is_http_only, body) = if let Some(rest) = trimmed.strip_prefix("#HttpOnly_") {
+            (true, rest)
+        } else if trimmed.starts_with('#') {
+            continue;
+        } else {
+            (false, trimmed)
+        };
+        let parts: Vec<&str> = body.split('\t').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let domain = parts[0].trim();
+        let path = parts[2].trim();
+        let is_secure = parts[3].trim().eq_ignore_ascii_case("TRUE");
+        let exp_raw = parts[4].trim().parse::<f64>().unwrap_or(0.0);
+        let name = parts[5].trim();
+        let value = parts[6].trim();
+        if domain.is_empty() || name.is_empty() {
+            continue;
+        }
+        cookies.push(ImportedCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: domain.to_string(),
+            path: if path.is_empty() { "/".to_string() } else { path.to_string() },
+            expires_unix: if exp_raw > 0.0 { Some(exp_raw) } else { None },
+            is_secure,
+            is_http_only,
+            same_site: 0,
+        });
+    }
+    cookies
+}
+
+pub fn import_from_netscape_file(path: &std::path::Path) -> Result<CookieImportResult, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let cookies = parse_netscape_cookies(&raw);
+    let label = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cookies.txt")
+        .to_string();
+    Ok(CookieImportResult {
+        browser_label: label,
+        cookies,
+        skipped_app_bound: 0,
+        skipped_other: 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -919,5 +977,20 @@ mod tests {
     fn base64_decoder_works() {
         assert_eq!(decode_base64("RFBBUEk=").as_deref(), Some(b"DPAPI".as_slice()));
         assert_eq!(decode_base64("aGVsbG8=").as_deref(), Some(b"hello".as_slice()));
+    }
+
+    #[test]
+    fn parses_netscape_cookies_txt() {
+        let sample = "# Netscape HTTP Cookie File\n\
+#HttpOnly_.example.com\tTRUE\t/\tTRUE\t1900000000\tsid\tabc123\n\
+sub.example.com\tFALSE\t/app\tFALSE\t0\tpref\tdark\n";
+        let list = parse_netscape_cookies(sample);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].domain, ".example.com");
+        assert!(list[0].is_http_only);
+        assert!(list[0].is_secure);
+        assert_eq!(list[0].expires_unix, Some(1900000000.0));
+        assert_eq!(list[1].name, "pref");
+        assert_eq!(list[1].expires_unix, None);
     }
 }

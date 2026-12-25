@@ -605,6 +605,163 @@ mod imp {
             .map(|_| ())
             .map_err(|e| format!("Failed to open link: {e}"))
     }
+
+    pub struct SingleInstanceGuard(*mut c_void);
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    extern "system" {
+        fn CreateMutexW(
+            attrs: *mut c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    /// Returns `Some(guard)` for the first running instance, or `None` if another
+    /// instance is already active (in which case its window is brought to front).
+    pub fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
+        let name = to_wide_null("Local\\ASDK.PPSidecar.SingleInstance");
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+            if handle.is_null() {
+                return Some(SingleInstanceGuard(std::ptr::null_mut()));
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                focus_existing_instance();
+                return None;
+            }
+            Some(SingleInstanceGuard(handle))
+        }
+    }
+
+    struct SearchOther {
+        self_pid: u32,
+        hwnd: *mut c_void,
+    }
+
+    extern "system" fn enum_other_self_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        unsafe {
+            let st = &mut *(lparam as *mut SearchOther);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != st.self_pid {
+                let mut buf = [0u16; 64];
+                let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 64);
+                if len > 0 {
+                    let os_title = OsString::from_wide(&buf[..len as usize]);
+                    if os_title.to_string_lossy() == "PPSidecar" {
+                        st.hwnd = hwnd;
+                        return 0;
+                    }
+                }
+            }
+            1
+        }
+    }
+
+    pub fn focus_existing_instance() {
+        let mut st = SearchOther {
+            self_pid: unsafe { GetCurrentProcessId() },
+            hwnd: std::ptr::null_mut(),
+        };
+        unsafe {
+            EnumWindows(enum_other_self_cb, (&mut st as *mut SearchOther) as isize);
+        }
+        if !st.hwnd.is_null() {
+            focus_window(st.hwnd);
+        }
+    }
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *mut c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+
+    pub fn pick_cookies_txt_file(owner_hwnd: Option<*mut c_void>) -> Option<std::path::PathBuf> {
+        const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+        let mut file_buf = vec![0u16; 1024];
+        let mut filter: Vec<u16> = "Cookie Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title = to_wide_null("Import cookies.txt");
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: owner_hwnd.unwrap_or(std::ptr::null_mut()),
+            h_instance: std::ptr::null_mut(),
+            lpstr_filter: filter.as_mut_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: std::ptr::null(),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null_mut(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        if end == 0 {
+            return None;
+        }
+        Some(std::path::PathBuf::from(OsString::from_wide(&file_buf[..end])))
+    }
 }
 
 #[cfg(not(windows))]
@@ -632,6 +789,10 @@ mod imp {
     pub fn enable_csxs_player_debug_mode() -> Result<(), String> { Ok(()) }
     pub fn set_run_at_startup(_: bool) -> Result<(), String> { Ok(()) }
     pub fn open_external_url(_: &str) -> Result<(), String> { Ok(()) }
+    pub struct SingleInstanceGuard;
+    pub fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> { Some(SingleInstanceGuard) }
+    pub fn focus_existing_instance() {}
+    pub fn pick_cookies_txt_file(_: Option<*mut c_void>) -> Option<std::path::PathBuf> { None }
 }
 
 pub use imp::*;

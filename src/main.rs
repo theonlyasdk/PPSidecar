@@ -31,6 +31,8 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
         let mut cached_self_hwnd: Option<*mut std::ffi::c_void> = None;
         let mut styled_for: Option<*mut std::ffi::c_void> = None;
         let mut animator = SlideAnimator::new(shared.collapsed.load(Ordering::Relaxed));
+        let mut persisted_width = shared.expanded_width.load(Ordering::Relaxed);
+        let mut pending_width: Option<(i32, Instant)> = None;
 
         loop {
             let sleep_ms = if animator.is_animating() { 10 } else { 55 };
@@ -146,9 +148,28 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
                         let cur_w_logical =
                             (((sr - sl) as f64) / scale).round() as i32 - EDGE_OVERHANG;
                         if (MIN_EXPANDED_WIDTH..=MAX_EXPANDED_WIDTH).contains(&cur_w_logical) {
-                            shared.expanded_width.store(cur_w_logical, Ordering::Relaxed);
+                            let prev = shared.expanded_width.swap(cur_w_logical, Ordering::Relaxed);
+                            if prev != cur_w_logical {
+                                pending_width = Some((cur_w_logical, Instant::now()));
+                            }
                         }
                     }
+                }
+            }
+
+            // Debounced persistence of user-resized docked panel width.
+            if let Some((w, at)) = pending_width {
+                if w != persisted_width && at.elapsed() >= Duration::from_millis(450) {
+                    persisted_width = w;
+                    pending_width = None;
+                    handle.update(move |s: &mut AppState, _| {
+                        if s.config.expanded_width != w {
+                            s.config.expanded_width = w;
+                            s.save_config();
+                        }
+                    });
+                } else if w == persisted_width {
+                    pending_width = None;
                 }
             }
 
@@ -279,6 +300,30 @@ fn poll(s: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    let is_headless = std::env::args().any(|a| {
+        matches!(
+            a.as_str(),
+            "--snap"
+                | "--trace"
+                | "--tree"
+                | "--frames"
+                | "--strip"
+                | "--first-pixels"
+                | "--list-scenes"
+                | "--list-windows"
+        )
+    });
+
+    // Enforce single running desktop instance (brings existing window to front).
+    let _instance_guard = if is_headless {
+        None
+    } else {
+        match win32::acquire_single_instance_lock() {
+            Some(g) => Some(g),
+            None => return,
+        }
+    };
+
     let cfg = config::load();
     let shared = Arc::new(SharedRuntime::from_config(&cfg));
     let http = reqwest::Client::builder()

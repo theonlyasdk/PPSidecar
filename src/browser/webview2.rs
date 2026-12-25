@@ -599,6 +599,7 @@ mod imp {
                         source: "browser".into(),
                         query: "browser".into(),
                         override_root: root_opt.clone(),
+                        max_cache_bytes: 500 * 1024 * 1024,
                     },
                 )
                 .await

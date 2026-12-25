@@ -1,10 +1,10 @@
 use super::{
-    CacheState, MediaItem, infer_alpha_hint, infer_format, is_challenge, make_id,
+    CacheState, MediaItem, get_text_with_retry, infer_alpha_hint, infer_format, is_challenge,
+    make_id,
 };
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::time::Duration;
 
 #[derive(Deserialize)]
 struct WikiResp {
@@ -42,24 +42,20 @@ struct WikiInfo {
 pub async fn search(
     client: &Client,
     query: &str,
+    page: u32,
 ) -> Result<(Vec<MediaItem>, bool, Option<String>), String> {
+    let offset = page.saturating_mul(20);
     let url = format!(
-        "https://commons.wikimedia.org/w/api.php?action=query&format=json&origin=*&generator=search&gsrnamespace=6&gsrlimit=20&gsrsearch={}&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=480",
+        "https://commons.wikimedia.org/w/api.php?action=query&format=json&origin=*&generator=search&gsrnamespace=6&gsrlimit=20&gsroffset={offset}&gsrsearch={}&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=480",
         urlencoding::encode(query)
     );
-    let resp = client
-        .get(&url)
-        .header(
-            "User-Agent",
-            "PPSidecar/0.3.0 (https://github.com/theonlyasdk/PPSidecar)",
-        )
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(9))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let status = resp.status().as_u16();
-    let body = resp.text().await.map_err(|e| e.to_string())?;
+    let (status, body) = get_text_with_retry(
+        client,
+        &url,
+        "PPSidecar/0.3.0 (https://github.com/theonlyasdk/PPSidecar)",
+        "application/json",
+    )
+    .await?;
     if is_challenge(status, &body) {
         return Ok((vec![], true, Some("rate-limited".into())));
     }

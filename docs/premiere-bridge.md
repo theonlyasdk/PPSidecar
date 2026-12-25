@@ -27,6 +27,8 @@ Installing performs two actions:
 2. Open **Window → Extensions → PPSidecar Bridge**.
 3. Open a project; queued browser downloads will import into the `PPSidecar` bin automatically.
 
-## Known limitation
+## Reliability
 
-`client.js` currently watches the default `%LOCALAPPDATA%\ASDK\PPSidecar\BrowserDownloads\import-queue.json` path even if a custom **Storage root** is set in Settings.
+- `client.js` reads `%LOCALAPPDATA%\ASDK\PPSidecar\config.json` to follow any custom **Storage root** set in Settings.
+- Both PPSidecar and `client.js` write `import-queue.json` atomically via temp-file rename and merge updates so downloads are never lost or double-imported.
+- `client.js` passes native ExtendScript arguments directly to `host.jsx`, avoiding `JSON.parse` on older ES3 Premiere Pro builds.

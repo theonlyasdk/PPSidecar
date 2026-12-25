@@ -1,13 +1,12 @@
 use super::{
-    BROWSER_UA, CacheState, MediaItem, decode_html_entities, infer_alpha_hint, infer_format,
-    is_challenge, make_id,
+    BROWSER_UA, CacheState, MediaItem, decode_html_entities, get_text_with_retry,
+    infer_alpha_hint, infer_format, is_challenge, make_id,
 };
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     if idx >= s.len() {
@@ -42,28 +41,20 @@ pub async fn search(
     client: &Client,
     query: &str,
     gifs_only: bool,
+    page: u32,
 ) -> Result<(Vec<MediaItem>, bool), String> {
     let filter = if gifs_only {
         "&qft=+filterui:photo-animatedgif"
     } else {
         ""
     };
+    let first = page.saturating_mul(35);
     let url = format!(
-        "https://www.bing.com/images/async?q={}&first=0&count=35&adlt=moderate{filter}",
+        "https://www.bing.com/images/async?q={}&first={first}&count=35&adlt=moderate{filter}",
         urlencoding::encode(query)
     );
-    let resp = client
-        .get(&url)
-        .header("User-Agent", BROWSER_UA)
-        .header("Accept", "text/html,application/xhtml+xml")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .timeout(Duration::from_secs(9))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let status = resp.status().as_u16();
-    let html = resp.text().await.map_err(|e| e.to_string())?;
+    let (status, html) =
+        get_text_with_retry(client, &url, BROWSER_UA, "text/html,application/xhtml+xml").await?;
     if is_challenge(status, &html) {
         return Ok((vec![], true));
     }

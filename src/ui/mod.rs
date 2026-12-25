@@ -366,4 +366,26 @@ mod tests {
         assert!(rt.find("lightbox-backdrop").is_some());
         assert!(rt.find("lb-close").is_some());
     }
+
+    #[test]
+    fn browser_hides_webview_under_overlays_and_settings_search_filters_rows() {
+        let mut st = AppState::for_headless_test();
+        st.route = Route::Browser;
+        assert!(st.webview_should_be_visible());
+        st.open_overlay = Some("app-menu".into());
+        assert!(!st.webview_should_be_visible());
+        st.open_overlay = None;
+        st.show_toast("Saved", false);
+        assert!(!st.webview_should_be_visible());
+        st.toast = None;
+        assert!(st.webview_should_be_visible());
+
+        // Settings search for "zoom" should show only the Zoom row, not unrelated Window rows.
+        st.route = Route::Settings(SettingsTab::General);
+        st.settings_search = rune::TextEdit::new("zoom");
+        let mut rt = Runtime::new(st, view, (540.0, 680.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("sr-zoom").is_some());
+        assert!(rt.find("sr-win-startup").is_none());
+    }
 }

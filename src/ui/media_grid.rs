@@ -333,6 +333,25 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
             }
             grid_col = grid_col.child(r);
         }
+        if s.has_more && !s.searching {
+            grid_col = grid_col.child(
+                row()
+                    .w_full()
+                    .pt(6.0)
+                    .pb(4.0)
+                    .center()
+                    .child(
+                        Button::new(if s.loading_more { "Loading…" } else { "Load more" })
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .disabled(s.loading_more)
+                            .help("Fetch the next page of results")
+                            .on_press(|s: &mut AppState| s.load_more_results())
+                            .build(k)
+                            .key("media-load-more"),
+                    ),
+            );
+        }
     }
 
     let selected_bar = s

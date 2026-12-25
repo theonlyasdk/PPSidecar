@@ -1,9 +1,10 @@
-use super::{BROWSER_UA, CacheState, MediaItem, is_challenge, make_id, slugify_query};
+use super::{
+    BROWSER_UA, CacheState, MediaItem, get_text_with_retry, is_challenge, make_id, slugify_query,
+};
 use regex::Regex;
 use reqwest::Client;
 use std::collections::HashSet;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 pub async fn search(client: &Client, query: &str) -> Result<(Vec<MediaItem>, bool), String> {
     let slug = slugify_query(query);
@@ -11,17 +12,8 @@ pub async fn search(client: &Client, query: &str) -> Result<(Vec<MediaItem>, boo
         return Ok((vec![], false));
     }
     let url = format!("https://giphy.com/search/{slug}");
-    let resp = client
-        .get(&url)
-        .header("User-Agent", BROWSER_UA)
-        .header("Accept", "text/html,application/xhtml+xml")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .timeout(Duration::from_secs(9))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let status = resp.status().as_u16();
-    let html = resp.text().await.map_err(|e| e.to_string())?;
+    let (status, html) =
+        get_text_with_retry(client, &url, BROWSER_UA, "text/html,application/xhtml+xml").await?;
     if is_challenge(status, &html) {
         return Ok((vec![], true));
     }

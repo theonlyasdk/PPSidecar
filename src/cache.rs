@@ -16,6 +16,11 @@ fn index_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn queue_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheEntryMeta {
@@ -53,6 +58,7 @@ pub struct CacheRequest {
     pub source: String,
     pub query: String,
     pub override_root: Option<String>,
+    pub max_cache_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +161,94 @@ pub fn sniff_real_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     }
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some(("webp", "image/webp"));
+    }
+    None
+}
+
+/// Extracts `(width, height)` directly from PNG, GIF, JPEG, or WebP headers.
+pub fn sniff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + length(4) + "IHDR"(4) + width(4 BE) + height(4 BE)
+    if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // GIF: "GIF87a"/"GIF89a" + width(2 LE) + height(2 LE)
+    if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // WebP: RIFF....WEBP + chunk tag
+    if bytes.len() >= 30 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8X" if bytes.len() >= 30 => {
+                let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+                let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+                return Some((w, h));
+            }
+            b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2f => {
+                let b0 = bytes[21] as u32;
+                let b1 = bytes[22] as u32;
+                let b2 = bytes[23] as u32;
+                let b3 = bytes[24] as u32;
+                let w = 1 + (b0 | ((b1 & 0x3f) << 8));
+                let h = 1 + (((b1 >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10)) & 0x3fff);
+                return Some((w, h));
+            }
+            b"VP8 " if bytes.len() >= 30 && bytes[23] == 0x9d && bytes[24] == 0x01 && bytes[25] == 0x2a => {
+                let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff) as u32;
+                let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            _ => {}
+        }
+    }
+    // JPEG: scan SOF0/1/2/3/5/6/7/9/10/11/13/14/15 segments
+    if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
+        let mut i = 2usize;
+        while i + 3 < bytes.len() {
+            if bytes[i] != 0xff {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xff {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xd8 || marker == 0xd9 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+            );
+            if is_sof && seg_len >= 7 && i + 7 <= bytes.len() {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            i += seg_len;
+        }
     }
     None
 }
@@ -314,6 +408,7 @@ pub async fn ensure_cached(client: &Client, req: CacheRequest) -> Result<CacheRe
     };
 
     let mime_type = mime_str.to_string();
+    let (det_w, det_h) = sniff_image_dimensions(&bytes).unwrap_or((req.width, req.height));
     let file_name = format!("{}-{}.{}", slugify(&req.title), fnv1a_hex(&req.url), ext);
     let full_path = dir.join(&file_name);
 
@@ -332,14 +427,15 @@ pub async fn ensure_cached(client: &Client, req: CacheRequest) -> Result<CacheRe
                 byte_size: bytes.len() as u64,
                 mime_type: mime_type.clone(),
                 title: req.title,
-                width: req.width,
-                height: req.height,
+                width: det_w,
+                height: det_h,
                 source: req.source,
                 query: req.query,
                 used_thumb,
                 last_used_at: now_ms(),
             },
         );
+        prune_index_lru(&dir, &mut index, req.max_cache_bytes).await;
         save_index(&dir, &index).await;
     }
 
@@ -347,6 +443,58 @@ pub async fn ensure_cached(client: &Client, req: CacheRequest) -> Result<CacheRe
         local_path,
         file_name,
     })
+}
+
+async fn prune_index_lru(
+    _dir: &Path,
+    index: &mut HashMap<String, CacheEntryMeta>,
+    max_bytes: u64,
+) {
+    // Drop entries whose backing file was deleted externally.
+    let mut missing = Vec::new();
+    for (url, meta) in index.iter() {
+        if fs::metadata(&meta.local_path).await.is_err() {
+            missing.push(url.clone());
+        }
+    }
+    for url in missing {
+        index.remove(&url);
+    }
+
+    if max_bytes == 0 {
+        return;
+    }
+
+    let mut total: u64 = index.values().map(|e| e.byte_size).sum();
+    if total <= max_bytes {
+        return;
+    }
+
+    let mut entries: Vec<(String, u64, u64, String)> = index
+        .iter()
+        .map(|(k, v)| (k.clone(), v.last_used_at, v.byte_size, v.local_path.clone()))
+        .collect();
+    entries.sort_by_key(|(_, ts, _, _)| *ts);
+
+    for (key, _, size, path) in entries {
+        if total <= max_bytes {
+            break;
+        }
+        let _ = fs::remove_file(&path).await;
+        index.remove(&key);
+        total = total.saturating_sub(size);
+    }
+}
+
+pub async fn prune_lru(sub_module: &str, override_root: Option<&str>, max_bytes: u64) {
+    let dir = resolve_cache_dir(sub_module, override_root);
+    let _guard = index_lock().lock().await;
+    if fs::metadata(&dir).await.is_err() {
+        return;
+    }
+    let mut index = load_index(&dir).await;
+    prune_index_lru(&dir, &mut index, max_bytes).await;
+    save_index(&dir, &index).await;
 }
 
 pub async fn stats(sub_module: &str, override_root: Option<&str>) -> CacheStats {
@@ -430,6 +578,7 @@ pub fn enqueue_premiere_import(
     };
 
     if auto_import {
+        let _guard = queue_lock().lock().ok();
         let _ = std::fs::create_dir_all(downloads_dir);
         let q_path = downloads_dir.join("import-queue.json");
         let mut queue: ImportQueueFile = std::fs::read_to_string(&q_path)
@@ -443,14 +592,30 @@ pub fn enqueue_premiere_import(
             queue.bin_name = "PPSidecar".into();
         }
         queue.items.push(item.clone());
+        // Prune oldest already-imported records while keeping all pending entries intact.
         if queue.items.len() > 200 {
-            let drain = queue.items.len() - 200;
-            queue.items.drain(0..drain);
+            let mut excess = queue.items.len() - 200;
+            queue.items.retain(|it| {
+                if excess > 0 && it.imported {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
         if let Ok(json) = serde_json::to_string_pretty(&queue) {
-            let tmp = downloads_dir.join(format!("import-queue.{}.tmp", now_ms()));
+            let tmp = downloads_dir.join(format!("import-queue.{}-{}.tmp", std::process::id(), now_ms()));
             if std::fs::write(&tmp, &json).is_ok() {
-                if std::fs::rename(&tmp, &q_path).is_err() {
+                let mut renamed = false;
+                for _ in 0..3 {
+                    if std::fs::rename(&tmp, &q_path).is_ok() {
+                        renamed = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                if !renamed {
                     let _ = std::fs::write(&q_path, &json);
                     let _ = std::fs::remove_file(&tmp);
                 }
@@ -576,5 +741,75 @@ mod tests {
     fn resolves_ppsidecar_paths() {
         let dir = resolve_downloads_dir(Some("D:\\CacheRoot"));
         assert!(dir.ends_with("ASDK\\PPSidecar\\BrowserDownloads") || dir.ends_with("ASDK/PPSidecar/BrowserDownloads"));
+    }
+
+    #[test]
+    fn sniffs_dimensions_for_png_gif_and_jpeg() {
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&1920u32.to_be_bytes());
+        png[20..24].copy_from_slice(&1080u32.to_be_bytes());
+        assert_eq!(sniff_image_dimensions(&png), Some((1920, 1080)));
+
+        let mut gif = vec![0u8; 10];
+        gif[..6].copy_from_slice(b"GIF89a");
+        gif[6..8].copy_from_slice(&480u16.to_le_bytes());
+        gif[8..10].copy_from_slice(&270u16.to_le_bytes());
+        assert_eq!(sniff_image_dimensions(&gif), Some((480, 270)));
+
+        let jpeg = [
+            0xff, 0xd8, // SOI
+            0xff, 0xc0, 0x00, 0x11, 0x08, // SOF0 header
+            0x02, 0xd0, // height = 720
+            0x05, 0x00, // width = 1280
+            0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+        ];
+        assert_eq!(sniff_image_dimensions(&jpeg), Some((1280, 720)));
+    }
+
+    #[test]
+    fn lru_pruning_evicts_oldest_files() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("ppsidecar_lru_test_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir).await;
+            fs::create_dir_all(&dir).await.unwrap();
+            let old_p = dir.join("old.bin");
+            let new_p = dir.join("new.bin");
+            fs::write(&old_p, vec![1u8; 60]).await.unwrap();
+            fs::write(&new_p, vec![2u8; 60]).await.unwrap();
+
+            let mut idx = HashMap::new();
+            idx.insert("old".into(), CacheEntryMeta {
+                url: "old".into(),
+                file_name: "old.bin".into(),
+                local_path: old_p.to_string_lossy().into(),
+                byte_size: 60,
+                mime_type: "image/png".into(),
+                title: "old".into(),
+                width: 1, height: 1, source: "bing".into(), query: "q".into(),
+                used_thumb: false,
+                last_used_at: 100,
+            });
+            idx.insert("new".into(), CacheEntryMeta {
+                url: "new".into(),
+                file_name: "new.bin".into(),
+                local_path: new_p.to_string_lossy().into(),
+                byte_size: 60,
+                mime_type: "image/png".into(),
+                title: "new".into(),
+                width: 1, height: 1, source: "bing".into(), query: "q".into(),
+                used_thumb: false,
+                last_used_at: 200,
+            });
+
+            prune_index_lru(&dir, &mut idx, 80).await;
+            assert!(!idx.contains_key("old"));
+            assert!(idx.contains_key("new"));
+            assert!(!old_p.exists());
+            assert!(new_p.exists());
+            let _ = fs::remove_dir_all(&dir).await;
+        });
     }
 }

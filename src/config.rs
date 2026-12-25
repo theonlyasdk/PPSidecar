@@ -13,6 +13,30 @@ pub const UI_SCALE_PRESETS: &[(f32, &str)] = &[
     (1.5, "150%"),
 ];
 
+pub const MAX_CACHE_PRESETS: &[(u64, &str)] = &[
+    (100, "100 MB"),
+    (250, "250 MB"),
+    (500, "500 MB"),
+    (1024, "1 GB"),
+    (2048, "2 GB"),
+];
+
+pub fn max_cache_label(mb: u64) -> &'static str {
+    MAX_CACHE_PRESETS
+        .iter()
+        .min_by_key(|(v, _)| v.abs_diff(mb))
+        .map(|(_, l)| *l)
+        .unwrap_or("500 MB")
+}
+
+pub fn parse_max_cache_mb(label: &str) -> u64 {
+    MAX_CACHE_PRESETS
+        .iter()
+        .find(|(_, l)| *l == label)
+        .map(|(v, _)| *v)
+        .unwrap_or(500)
+}
+
 pub fn ui_scale_label(scale: f32) -> &'static str {
     UI_SCALE_PRESETS
         .iter()
@@ -125,6 +149,7 @@ pub struct AppConfig {
     pub ui_scale: f32,
     pub show_menu_button: bool,
     pub settings_rail_width: f32,
+    pub max_cache_mb: u64,
     pub browser_auto_import: bool,
     pub pinned_tabs: Vec<PinnedTab>,
     pub enabled_providers: HashMap<String, bool>,
@@ -149,6 +174,7 @@ impl Default for AppConfig {
             ui_scale: 1.0,
             show_menu_button: false,
             settings_rail_width: 132.0,
+            max_cache_mb: 500,
             browser_auto_import: true,
             pinned_tabs: PinnedTab::ALL.to_vec(),
             enabled_providers,

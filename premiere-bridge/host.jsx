@@ -1,4 +1,4 @@
-// PPSidecar Premiere Pro ExtendScript Host
+// PPSidecar Premiere Pro ExtendScript Host (ES3-safe — no JSON.parse required)
 // Finds or creates the target bin and imports downloaded files directly into it.
 
 function ppsFindOrCreateBin(binName) {
@@ -13,14 +13,12 @@ function ppsFindOrCreateBin(binName) {
   return root.createBin(binName);
 }
 
-function ppsImportFiles(payloadJson) {
+function ppsImportFiles(binName, paths) {
   try {
     if (!app.project) return "NO_PROJECT";
-    var data = JSON.parse(payloadJson);
-    var binName = data.binName || "PPSidecar";
-    var paths = data.paths || [];
-    if (!paths.length) return "EMPTY";
-    var bin = ppsFindOrCreateBin(binName);
+    var targetBin = binName && String(binName).length ? String(binName) : "PPSidecar";
+    if (!paths || !paths.length) return "EMPTY";
+    var bin = ppsFindOrCreateBin(targetBin);
     var ok = app.project.importFiles(paths, true, bin || app.project.rootItem, false);
     return ok ? "OK" : "IMPORT_FAILED";
   } catch (e) {

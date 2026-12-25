@@ -26,7 +26,7 @@ pub fn view(
             SettingsTab::General => general_pane(s, p, overlays),
             SettingsTab::Sources => sources_pane(s, p),
             SettingsTab::Browser => browser_pane(s, p, overlays),
-            SettingsTab::Storage => storage_pane(s, p),
+            SettingsTab::Storage => storage_pane(s, p, overlays),
             SettingsTab::About => about_pane(p),
         }
     } else {
@@ -458,6 +458,16 @@ fn browser_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                         .key("cookie-rescan-btn"),
                 )
                 .child(
+                    Button::new("Import file")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .disabled(s.cookie_import_busy)
+                        .help("Import a Netscape cookies.txt file (useful for v20 app-bound browsers)")
+                        .on_press(|s: &mut AppState| s.import_cookies_from_file())
+                        .build(k)
+                        .key("cookie-import-file-btn"),
+                )
+                .child(
                     Button::new(if s.cookie_import_busy { "Importing…" } else { "Import" })
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Small)
@@ -489,10 +499,25 @@ fn browser_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
     settings_section(p, "cookies-sec", "Cookie Import", cookie_rows)
 }
 
-fn storage_pane(s: &AppState, p: Paint) -> El {
+fn storage_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
     let k = p.k;
     let total_files = s.cache_stats_images.file_count + s.cache_stats_gifs.file_count;
     let total_bytes = s.cache_stats_images.total_bytes + s.cache_stats_gifs.total_bytes;
+
+    let cache_options: Vec<&'static str> = config::MAX_CACHE_PRESETS.iter().map(|(_, l)| *l).collect();
+    let cache_current = config::max_cache_label(s.config.max_cache_mb);
+    let max_cache_select = Select::new("max-cache-select", &cache_options)
+        .label("Max cache size")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(cache_current))
+        .open(s.is_overlay_open("max-cache-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("max-cache-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            s.set_max_cache_mb(config::parse_max_cache_mb(v));
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
 
     // Autosaving storage root input: actual default path pre-filled inside the box, folder icon, no Apply button.
     let root_input = TextInput::new(&s.override_root_edit)
@@ -543,6 +568,13 @@ fn storage_pane(s: &AppState, p: Paint) -> El {
                     Badge::new(format!("{total_files} · {}", format_bytes(total_bytes)))
                         .variant(BadgeVariant::Subtle)
                         .build(k),
+                ),
+                setting_row(
+                    p,
+                    "cache-limit-row",
+                    Some(&ic::SLIDERS_HORIZONTAL),
+                    "Max cache",
+                    max_cache_select,
                 ),
                 setting_row(
                     p,
@@ -709,9 +741,10 @@ fn about_pane(p: Paint) -> El {
 
 fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) -> El {
     let mut sections = Vec::new();
-    let matches = |text: &str| text.to_lowercase().contains(q);
+    let matches = |terms: &[&str]| terms.iter().any(|t| t.to_lowercase().contains(q));
 
-    if matches("zoom") || matches("appearance") || matches("scale") {
+    // Appearance
+    if matches(&["zoom", "scale", "appearance", "ui size"]) {
         sections.push(settings_section(
             p,
             "sr-appearance",
@@ -719,35 +752,248 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
             [setting_row(p, "sr-zoom", Some(&ic::ZOOM_IN), "Zoom", zoom_select(s, p, overlays))],
         ));
     }
-    if matches("pinned") || matches("bar") || matches("tab") || matches("home") || matches("media") || matches("browser") || matches("settings") {
-        let rows: Vec<El> = PinnedTab::ALL
-            .into_iter()
-            .map(|tab| {
-                let sw = Switch::new(s.config.is_tab_pinned(tab))
-                    .web()
-                    .key(format!("sr-pin-sw-{}", tab.key_suffix()))
-                    .label(tab.label())
-                    .hide_label()
-                    .on_toggle(move |s: &mut AppState| s.toggle_pinned_tab(tab))
-                    .build(p.k);
-                setting_row(p, &format!("sr-pin-{}", tab.key_suffix()), Some(&ic::PIN), tab.label(), sw)
-            })
-            .collect();
-        sections.push(settings_section(p, "sr-pinned", "Pinned bar", rows));
+
+    // Pinned bar (per-row match)
+    let mut pinned_rows = Vec::new();
+    for tab in PinnedTab::ALL {
+        if matches(&["pinned bar", "tab", tab.label()]) {
+            let sw = Switch::new(s.config.is_tab_pinned(tab))
+                .web()
+                .key(format!("sr-pin-sw-{}", tab.key_suffix()))
+                .label(tab.label())
+                .hide_label()
+                .on_toggle(move |s: &mut AppState| s.toggle_pinned_tab(tab))
+                .build(p.k);
+            pinned_rows.push(setting_row(
+                p,
+                &format!("sr-pin-{}", tab.key_suffix()),
+                Some(&ic::PIN),
+                tab.label(),
+                sw,
+            ));
+        }
     }
-    if matches("dock") || matches("premiere") || matches("window") || matches("tray") || matches("startup") || matches("top") {
-        sections.push(general_pane(s, p, overlays));
+    if !pinned_rows.is_empty() {
+        sections.push(settings_section(p, "sr-pinned", "Pinned bar", pinned_rows));
     }
-    if matches("bing") || matches("openverse") || matches("wikimedia") || matches("tenor") || matches("giphy") || matches("source") || matches("provider") {
-        sections.push(sources_pane(s, p));
+
+    // Window (per-row match)
+    let mut window_rows = Vec::new();
+    if matches(&["show menu button", "menu", "hamburger", "window"]) {
+        window_rows.push(switch_row(
+            p,
+            "sr-win-menu",
+            Some(&ic::MENU),
+            "Show menu button",
+            s.config.show_menu_button,
+            |s| s.set_show_menu_button(!s.config.show_menu_button),
+        ));
     }
-    if matches("cookie") || matches("browser") || matches("chrome") || matches("firefox") || matches("cromite") || matches("waterfox") {
+    if matches(&["always on top", "pin window", "top", "window"]) {
+        window_rows.push(switch_row(
+            p,
+            "sr-win-pin",
+            Some(&ic::PIN),
+            "Always on top",
+            s.config.always_on_top,
+            |s| s.set_pinned(!s.config.always_on_top),
+        ));
+    }
+    if matches(&["follow premiere focus", "auto hide", "premiere", "window"]) {
+        window_rows.push(switch_row(
+            p,
+            "sr-win-autohide",
+            Some(&ic::EYE),
+            "Follow Premiere focus",
+            s.config.auto_hide_premiere,
+            |s| s.set_auto_hide_premiere(!s.config.auto_hide_premiere),
+        ));
+    }
+    if matches(&["hide to tray", "tray", "close", "window"]) {
+        window_rows.push(switch_row(
+            p,
+            "sr-win-tray",
+            Some(&ic::EYE_OFF),
+            "Hide to tray",
+            s.config.hide_to_tray,
+            |s| s.set_hide_to_tray(!s.config.hide_to_tray),
+        ));
+    }
+    if matches(&["open at startup", "startup", "boot", "window"]) {
+        window_rows.push(switch_row(
+            p,
+            "sr-win-startup",
+            Some(&ic::ROTATE_CW),
+            "Open at startup",
+            s.run_at_startup,
+            |s| s.toggle_run_at_startup(),
+        ));
+    }
+    if !window_rows.is_empty() {
+        sections.push(settings_section(p, "sr-window", "Window", window_rows));
+    }
+
+    // Docking (only when Premiere is open)
+    if s.premiere_open {
+        let mut dock_rows = Vec::new();
+        if matches(&["dock position", "docking", "left", "right", "premiere"]) {
+            dock_rows.push(setting_row(
+                p,
+                "sr-dock-pos",
+                Some(&ic::PANEL_RIGHT_CLOSE),
+                "Dock position",
+                dock_select(s, p, overlays),
+            ));
+        }
+        if matches(&["auto-collapse", "autocollapse", "collapse", "docking"]) {
+            dock_rows.push(switch_row(
+                p,
+                "sr-dock-collapse",
+                Some(&ic::PANEL_LEFT_CLOSE),
+                "Auto-collapse",
+                s.config.auto_collapse,
+                |s| s.set_auto_collapse(!s.config.auto_collapse),
+            ));
+        }
+        if !dock_rows.is_empty() {
+            sections.push(settings_section(p, "sr-docking", "Docking", dock_rows));
+        }
+    }
+
+    // Media Sources (per-row match)
+    let mut source_rows = Vec::new();
+    for (id, ic_ref, label) in [
+        ("bing", &ic::SEARCH, "Bing"),
+        ("openverse", &ic::IMAGE, "Openverse"),
+        ("wikimedia", &ic::GLOBE, "Wikimedia"),
+        ("tenor", &ic::FILM, "Tenor"),
+        ("giphy", &ic::SPARKLES, "Giphy"),
+    ] {
+        if matches(&[id, label, "sources", "providers", "media"]) {
+            let enabled = s.config.is_provider_enabled(id);
+            let id_owned = id.to_string();
+            let sw = Switch::new(enabled)
+                .web()
+                .key(format!("sr-src-sw-{id}"))
+                .label(label)
+                .hide_label()
+                .on_toggle(move |s: &mut AppState| {
+                    let next = !s.config.is_provider_enabled(&id_owned);
+                    s.config.enabled_providers.insert(id_owned.clone(), next);
+                    s.save_config();
+                })
+                .build(p.k);
+            source_rows.push(setting_row(
+                p,
+                &format!("sr-src-{id}"),
+                Some(ic_ref),
+                label,
+                sw,
+            ));
+        }
+    }
+    if !source_rows.is_empty() {
+        sections.push(settings_section(p, "sr-sources", "Media Providers", source_rows));
+    }
+
+    // Browser Cookie Import
+    if matches(&["cookie", "browser", "chrome", "firefox", "cromite", "waterfox", "brave", "edge", "import", "cookies.txt"]) {
         sections.push(browser_pane(s, p, overlays));
     }
-    if matches("storage") || matches("cache") || matches("bridge") || matches("folder") || matches("extension") || matches("install") {
-        sections.push(storage_pane(s, p));
+
+    // Storage & Cache (per-row match)
+    if matches(&["storage", "root", "folder", "path"]) {
+        let root_input = TextInput::new(&s.override_root_edit)
+            .width(None)
+            .label("Storage root")
+            .leading_icon(&ic::FOLDER)
+            .leading_icon_size(14.0)
+            .on_edit(|s: &mut AppState| &mut s.override_root_edit)
+            .on_change(|s: &mut AppState, _| s.apply_override_root_autosave())
+            .on_blur(|s: &mut AppState, _| s.apply_override_root_autosave())
+            .on_submit(|s: &mut AppState, _| s.apply_override_root_autosave())
+            .build(p.k)
+            .key("sr-storage-root-input");
+        sections.push(settings_section(
+            p,
+            "sr-storage-root",
+            "Storage root",
+            [row().w_full().padding(10.0).center_y().child(el().grow(1.0).min_w(0.0).child(root_input))],
+        ));
     }
-    if matches("about") || matches("version") || matches("source") || matches("license") || matches("asdk") || matches("author") || matches("github") {
+    if matches(&["cache", "max cache", "clear", "limit", "storage", "disk"]) {
+        let total_files = s.cache_stats_images.file_count + s.cache_stats_gifs.file_count;
+        let total_bytes = s.cache_stats_images.total_bytes + s.cache_stats_gifs.total_bytes;
+        let cache_options: Vec<&'static str> = config::MAX_CACHE_PRESETS.iter().map(|(_, l)| *l).collect();
+        let max_cache_select = Select::new("sr-max-cache-select", &cache_options)
+            .label("Max cache size")
+            .appearance(SelectAppearance::Inline)
+            .current(Some(config::max_cache_label(s.config.max_cache_mb)))
+            .open(s.is_overlay_open("sr-max-cache-select"))
+            .on_toggle(|s: &mut AppState| s.toggle_overlay("sr-max-cache-select"))
+            .on_close(|s: &mut AppState| s.open_overlay = None)
+            .on_choose(|s: &mut AppState, v, _| {
+                s.set_max_cache_mb(config::parse_max_cache_mb(v));
+                s.open_overlay = None;
+            })
+            .build(p.k, overlays);
+        sections.push(settings_section(
+            p,
+            "sr-cache",
+            "Cache",
+            [
+                setting_row(
+                    p,
+                    "sr-cache-summary",
+                    Some(&ic::HARD_DRIVE),
+                    "Cached media",
+                    Badge::new(format!("{total_files} · {}", format_bytes(total_bytes)))
+                        .variant(BadgeVariant::Subtle)
+                        .build(p.k),
+                ),
+                setting_row(
+                    p,
+                    "sr-cache-limit",
+                    Some(&ic::SLIDERS_HORIZONTAL),
+                    "Max cache",
+                    max_cache_select,
+                ),
+            ],
+        ));
+    }
+    if matches(&["bridge", "extension", "queue downloads", "install", "premiere"]) {
+        let bridge_btn = Button::new(if s.bridge_installed { "Reinstall" } else { "Install" })
+            .variant(if s.bridge_installed { ButtonVariant::Neutral } else { ButtonVariant::Contrast })
+            .control_size(ControlSize::Small)
+            .help("Auto-install PPSidecar CEP Bridge into Premiere Pro")
+            .on_press(|s: &mut AppState| s.install_premiere_bridge())
+            .build(p.k)
+            .key("sr-bridge-install-btn");
+        sections.push(settings_section(
+            p,
+            "sr-bridge",
+            "Premiere Bridge",
+            [
+                switch_row(
+                    p,
+                    "sr-br-autoimport",
+                    Some(&ic::CLOUD_UPLOAD),
+                    "Queue downloads",
+                    s.config.browser_auto_import,
+                    |s| s.set_browser_auto_import(!s.config.browser_auto_import),
+                ),
+                setting_row(
+                    p,
+                    "sr-br-bridge",
+                    Some(&ic::PUZZLE),
+                    if s.bridge_installed { "Extension (installed)" } else { "Extension" },
+                    bridge_btn,
+                ),
+            ],
+        ));
+    }
+
+    if matches(&["about", "version", "source", "license", "asdk", "author", "github"]) {
         sections.push(about_pane(p));
     }
 
