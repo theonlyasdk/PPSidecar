@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>PPSidecar Bridge</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 12px;
+        background: #18181b;
+        color: #ededf0;
+        font-family: "Segoe UI", sans-serif;
+        font-size: 12px;
+      }
+      .top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      button {
+        padding: 4px 10px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 5px;
+        background: #232328;
+        color: #ededf0;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #2d2d33;
+      }
+      #status {
+        color: #7bd8a4;
+        margin-bottom: 6px;
+      }
+      #folder {
+        font-family: Consolas, monospace;
+        font-size: 11px;
+        color: #84848e;
+        word-break: break-all;
+        margin-bottom: 10px;
+      }
+      ul {
+        margin: 0;
+        padding-left: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .muted {
+        color: #84848e;
+        list-style: none;
+        margin-left: -16px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="top">
+      <h1>PPSidecar Bridge</h1>
+      <button id="toggle" type="button">Auto-import: ON</button>
+    </div>
+    <div id="status">Watching for PPSidecar downloads…</div>
+    <div id="folder"></div>
+    <ul id="list"></ul>
+    <script src="client.js"></script>
+  </body>
+</html>

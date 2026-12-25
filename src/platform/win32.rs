@@ -1,0 +1,637 @@
+#[cfg(windows)]
+mod imp {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    type EnumProc = extern "system" fn(*mut c_void, isize) -> i32;
+
+    extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        fn GetCurrentProcessId() -> u32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            proc_handle: *mut c_void,
+            flags: u32,
+            buf: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn EnumWindows(cb: EnumProc, lparam: isize) -> i32;
+        fn IsWindow(hwnd: *mut c_void) -> i32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+        fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn GetCursorPos(pt: *mut Point) -> i32;
+        fn GetWindowTextW(hwnd: *mut c_void, buf: *mut u16, max_count: i32) -> i32;
+        fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *mut c_void,
+            cb_attribute: u32,
+        ) -> i32;
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const HWND_TOPMOST: *mut c_void = -1isize as *mut c_void;
+    const HWND_NOTOPMOST: *mut c_void = -2isize as *mut c_void;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+
+    pub fn set_corner_preference_round(hwnd: *mut c_void) {
+        unsafe {
+            let pref: u32 = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&pref as *const u32) as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+
+    fn exe_name_for_pid(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 520];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(handle);
+            if ok == 0 || len == 0 {
+                return None;
+            }
+            let path = OsString::from_wide(&buf[..len as usize])
+                .to_string_lossy()
+                .to_lowercase();
+            path.rsplit(['\\', '/']).next().map(String::from)
+        }
+    }
+
+    pub fn foreground_exe_name() -> Option<String> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            exe_name_for_pid(pid)
+        }
+    }
+
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        unsafe {
+            let mut pt = Point::default();
+            if GetCursorPos(&mut pt) != 0 {
+                Some((pt.x, pt.y))
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn is_valid_window(hwnd: *mut c_void) -> bool {
+        !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }
+    }
+
+    pub fn is_valid_visible_window(hwnd: *mut c_void) -> bool {
+        !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 }
+    }
+
+    pub fn is_window_visible(hwnd: *mut c_void) -> bool {
+        !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 }
+    }
+
+    pub fn set_window_visible(hwnd: *mut c_void, visible: bool) {
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    pub fn focus_window(hwnd: *mut c_void) {
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+
+    pub fn set_always_on_top(hwnd: *mut c_void, on_top: bool) {
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn window_dpi_scale(hwnd: *mut c_void) -> f64 {
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0 { 1.0 } else { (dpi as f64) / 96.0 }
+    }
+
+    pub fn window_rect(hwnd: *mut c_void) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let mut r = Rect::default();
+            if GetWindowRect(hwnd, &mut r) != 0 {
+                Some((r.left, r.top, r.right, r.bottom))
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn extended_window_rect(hwnd: *mut c_void) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let mut r = Rect::default();
+            let hr = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut r as *mut Rect) as *mut c_void,
+                std::mem::size_of::<Rect>() as u32,
+            );
+            if hr == 0 && r.right > r.left && r.bottom > r.top {
+                return Some((r.left, r.top, r.right, r.bottom));
+            }
+        }
+        window_rect(hwnd)
+    }
+
+    pub fn set_window_rect(hwnd: *mut c_void, x: i32, y: i32, w: i32, h: i32) {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    pub fn is_minimized(hwnd: *mut c_void) -> bool {
+        unsafe { IsIconic(hwnd) != 0 }
+    }
+
+    struct SearchBest {
+        hwnd: *mut c_void,
+        area: i64,
+    }
+
+    extern "system" fn enum_ppro_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if let Some(exe) = exe_name_for_pid(pid) {
+                if exe.contains("adobe premiere pro") {
+                    let mut r = Rect::default();
+                    if GetWindowRect(hwnd, &mut r) != 0 {
+                        let w = (r.right - r.left).max(0) as i64;
+                        let h = (r.bottom - r.top).max(0) as i64;
+                        let area = if IsIconic(hwnd) != 0 { 1 } else { w * h };
+                        if IsIconic(hwnd) != 0 || (w >= 400 && h >= 300) {
+                            let best = &mut *(lparam as *mut SearchBest);
+                            if area > best.area {
+                                best.area = area;
+                                best.hwnd = hwnd;
+                            }
+                        }
+                    }
+                }
+            }
+            1
+        }
+    }
+
+    pub fn find_premiere_window() -> Option<*mut c_void> {
+        let mut best = SearchBest {
+            hwnd: std::ptr::null_mut(),
+            area: 0,
+        };
+        unsafe {
+            EnumWindows(enum_ppro_cb, (&mut best as *mut SearchBest) as isize);
+        }
+        if best.hwnd.is_null() { None } else { Some(best.hwnd) }
+    }
+
+    struct SearchSelf {
+        pid: u32,
+        hwnd: *mut c_void,
+    }
+
+    extern "system" fn enum_self_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        unsafe {
+            let st = &mut *(lparam as *mut SearchSelf);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == st.pid {
+                let mut buf = [0u16; 64];
+                let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 64);
+                if len > 0 {
+                    let os_title = OsString::from_wide(&buf[..len as usize]);
+                    if os_title.to_string_lossy() == "PPSidecar" {
+                        st.hwnd = hwnd;
+                        return 0;
+                    }
+                }
+            }
+            1
+        }
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadImageW(
+            hinst: *mut c_void,
+            name: *const u16,
+            r#type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> *mut c_void;
+        fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    const IMAGE_ICON: u32 = 1;
+    const LR_LOADFROMFILE: u32 = 0x0010;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+
+    pub fn set_window_icon_from_ico(hwnd: *mut c_void, ico_bytes: &[u8]) {
+        if hwnd.is_null() {
+            return;
+        }
+        let icon_path = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("ASDK")
+            .join("PPSidecar")
+            .join("app-icon.ico");
+        if let Some(parent) = icon_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(&icon_path, ico_bytes).is_err() {
+            return;
+        }
+        let wide = to_wide_null(&icon_path.to_string_lossy());
+        unsafe {
+            let small = LoadImageW(
+                std::ptr::null_mut(),
+                wide.as_ptr(),
+                IMAGE_ICON,
+                16,
+                16,
+                LR_LOADFROMFILE,
+            );
+            let big = LoadImageW(
+                std::ptr::null_mut(),
+                wide.as_ptr(),
+                IMAGE_ICON,
+                48,
+                48,
+                LR_LOADFROMFILE,
+            );
+            if !small.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small as isize);
+            }
+            if !big.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, big as isize);
+            }
+        }
+    }
+
+    pub fn is_premiere_installed() -> bool {
+        if find_premiere_window().is_some() {
+            return true;
+        }
+        // Check standard Adobe install directories
+        for env_key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(env_key) {
+                let adobe_dir = std::path::PathBuf::from(base).join("Adobe");
+                if let Ok(entries) = std::fs::read_dir(&adobe_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_lowercase();
+                        if name.starts_with("adobe premiere pro") {
+                            let exe = entry.path().join("Adobe Premiere Pro.exe");
+                            if exe.is_file() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: check HKLM Adobe Premiere Pro registry keys
+        const HKEY_LOCAL_MACHINE: *mut c_void = -2147483646isize as *mut c_void;
+        for sub in [
+            "SOFTWARE\\Adobe\\Premiere Pro",
+            "SOFTWARE\\WOW6432Node\\Adobe\\Premiere Pro",
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Adobe Premiere Pro.exe",
+        ] {
+            let wide = to_wide_null(sub);
+            let mut hkey: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey)
+                    == ERROR_SUCCESS
+                {
+                    RegCloseKey(hkey);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn enable_csxs_player_debug_mode() -> Result<(), String> {
+        const REG_OPTION_NON_VOLATILE: u32 = 0;
+        extern "system" {
+            #[link_name = "RegCreateKeyExW"]
+            fn reg_create_key_ex_w(
+                hkey: *mut c_void,
+                sub_key: *const u16,
+                reserved: u32,
+                class: *const u16,
+                options: u32,
+                sam_desired: u32,
+                security_attrs: *mut c_void,
+                phk_result: *mut *mut c_void,
+                disposition: *mut u32,
+            ) -> i32;
+        }
+        let val_name = to_wide_null("PlayerDebugMode");
+        let val_data = to_wide_null("1");
+        let val_bytes = (val_data.len() * 2) as u32;
+        for ver in ["10", "11", "12", "13", "14", "15"] {
+            let sub = to_wide_null(&format!("Software\\Adobe\\CSXS.{ver}"));
+            let mut hkey: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                let st = reg_create_key_ex_w(
+                    HKEY_CURRENT_USER,
+                    sub.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    std::ptr::null_mut(),
+                    &mut hkey,
+                    std::ptr::null_mut(),
+                );
+                if st == ERROR_SUCCESS {
+                    let _ = RegSetValueExW(
+                        hkey,
+                        val_name.as_ptr(),
+                        0,
+                        REG_SZ,
+                        val_data.as_ptr() as *const u8,
+                        val_bytes,
+                    );
+                    RegCloseKey(hkey);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn find_self_window() -> Option<*mut c_void> {
+        let mut st = SearchSelf {
+            pid: unsafe { GetCurrentProcessId() },
+            hwnd: std::ptr::null_mut(),
+        };
+        unsafe {
+            EnumWindows(enum_self_cb, (&mut st as *mut SearchSelf) as isize);
+        }
+        if st.hwnd.is_null() { None } else { Some(st.hwnd) }
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: *mut c_void,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            phk_result: *mut *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: *mut c_void,
+            value_name: *const u16,
+            reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: *mut c_void,
+            value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: *mut c_void, value_name: *const u16) -> i32;
+        fn RegCloseKey(hkey: *mut c_void) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: *mut c_void = -2147483647isize as *mut c_void;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const RUN_VALUE: &str = "PPSidecar";
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        let mut v: Vec<u16> = s.encode_utf16().collect();
+        v.push(0);
+        v
+    }
+
+    pub fn get_run_at_startup() -> bool {
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let name = to_wide_null(RUN_VALUE);
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey)
+                != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let mut size: u32 = 0;
+            let status = RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            );
+            RegCloseKey(hkey);
+            status == ERROR_SUCCESS && size > 0
+        }
+    }
+
+    pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let name = to_wide_null(RUN_VALUE);
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let open = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+            if open != ERROR_SUCCESS {
+                return Err(format!("Cannot open Run registry key (code {open})"));
+            }
+            let res = if enabled {
+                let exe = std::env::current_exe().map_err(|e| {
+                    RegCloseKey(hkey);
+                    e.to_string()
+                })?;
+                let cmd = format!("\"{}\" --hidden", exe.display());
+                let wide = to_wide_null(&cmd);
+                let bytes = (wide.len() * 2) as u32;
+                let st = RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wide.as_ptr() as *const u8,
+                    bytes,
+                );
+                if st == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(format!("Cannot write Run registry value (code {st})"))
+                }
+            } else {
+                let st = RegDeleteValueW(hkey, name.as_ptr());
+                if st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(format!("Cannot remove Run registry value (code {st})"))
+                }
+            };
+            RegCloseKey(hkey);
+            res
+        }
+    }
+
+    pub fn open_external_url(url: &str) -> Result<(), String> {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("Only HTTP(S) links are supported".into());
+        }
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open link: {e}"))
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use std::ffi::c_void;
+    pub fn set_corner_preference_round(_: *mut c_void) {}
+    pub fn foreground_exe_name() -> Option<String> { None }
+    pub fn cursor_pos() -> Option<(i32, i32)> { None }
+    pub fn is_valid_window(_: *mut c_void) -> bool { false }
+    pub fn is_valid_visible_window(_: *mut c_void) -> bool { false }
+    pub fn is_window_visible(_: *mut c_void) -> bool { true }
+    pub fn set_window_visible(_: *mut c_void, _: bool) {}
+    pub fn focus_window(_: *mut c_void) {}
+    pub fn set_always_on_top(_: *mut c_void, _: bool) {}
+    pub fn window_dpi_scale(_: *mut c_void) -> f64 { 1.0 }
+    pub fn window_rect(_: *mut c_void) -> Option<(i32, i32, i32, i32)> { None }
+    pub fn extended_window_rect(_: *mut c_void) -> Option<(i32, i32, i32, i32)> { None }
+    pub fn set_window_rect(_: *mut c_void, _: i32, _: i32, _: i32, _: i32) {}
+    pub fn is_minimized(_: *mut c_void) -> bool { false }
+    pub fn find_premiere_window() -> Option<*mut c_void> { None }
+    pub fn find_self_window() -> Option<*mut c_void> { None }
+    pub fn get_run_at_startup() -> bool { false }
+    pub fn set_window_icon_from_ico(_: *mut c_void, _: &[u8]) {}
+    pub fn is_premiere_installed() -> bool { false }
+    pub fn enable_csxs_player_debug_mode() -> Result<(), String> { Ok(()) }
+    pub fn set_run_at_startup(_: bool) -> Result<(), String> { Ok(()) }
+    pub fn open_external_url(_: &str) -> Result<(), String> { Ok(()) }
+}
+
+pub use imp::*;

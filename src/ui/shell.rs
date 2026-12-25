@@ -1,0 +1,754 @@
+use crate::cache;
+use crate::config::{DockMode, PinnedTab};
+use crate::state::{AppState, Route, SettingsTab};
+use crate::ui::components::{Paint, icon_glyph};
+use crate::ui::icons as ic;
+use rune::{ChromeInsets, Color, Cursor, El, Icon, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Menu, MenuItem};
+use std::sync::atomic::Ordering;
+
+pub const TITLEBAR_H: f32 = 38.0;
+pub const NAVBAR_H: f32 = 34.0;
+pub const LEFT_RAIL_W: f32 = 128.0;
+
+fn tab_icon(tab: PinnedTab) -> &'static Icon {
+    match tab {
+        PinnedTab::Home => &ic::HOME,
+        PinnedTab::Media => &ic::LAYOUT_GRID,
+        PinnedTab::Browser => &ic::GLOBE,
+        PinnedTab::Settings => &ic::SETTINGS,
+    }
+}
+
+fn tab_route(tab: PinnedTab) -> Route {
+    match tab {
+        PinnedTab::Home => Route::Home,
+        PinnedTab::Media => Route::Media,
+        PinnedTab::Browser => Route::Browser,
+        PinnedTab::Settings => Route::Settings(SettingsTab::General),
+    }
+}
+
+fn tab_tooltip(tab: PinnedTab) -> &'static str {
+    match tab {
+        PinnedTab::Home => "Open Home (right-click to customize)",
+        PinnedTab::Media => "Search images and GIFs (right-click to customize)",
+        PinnedTab::Browser => "Open web browser (right-click to customize)",
+        PinnedTab::Settings => "Open preferences (right-click to customize)",
+    }
+}
+
+fn crumb_link(
+    p: Paint,
+    key: &'static str,
+    label: &'static str,
+    tooltip: &'static str,
+    active: bool,
+    action: fn(&mut AppState, &mut Tx),
+) -> El {
+    let k = p.k;
+    if active {
+        return row()
+            .key(key)
+            .h(22.0)
+            .px(3.0)
+            .center_y()
+            .child(text(label).font(p.ui()).color(k.c.text_base));
+    }
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(tooltip)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(22.0)
+        .px(3.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .on_press(action)
+        .child(text(label).font(p.ui()).color(k.c.text_muted).a11y_hidden())
+}
+
+fn crumb_sep(p: Paint) -> El {
+    text("/").font(p.ui()).color(p.k.c.text_faint).a11y_hidden()
+}
+
+pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec<El>) -> El {
+    let k = p.k;
+
+    let app_menu = s.config.show_menu_button.then(|| {
+        let menu_trigger = IconButton::new(&ic::MENU)
+            .label("Menu")
+            .help("Open application menu")
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .expanded(s.is_overlay_open("app-menu"))
+            .on_press(|s: &mut AppState| s.toggle_overlay("app-menu"))
+            .build(k)
+            .key("title-menu-btn");
+
+        Menu::new("app-menu")
+            .trigger(menu_trigger)
+            .open(s.is_overlay_open("app-menu"))
+            .on_close(|s: &mut AppState| s.open_overlay = None)
+            .item(
+                MenuItem::new("Home")
+                    .key("menu-home")
+                    .icon(&ic::HOME)
+                    .on_select_tx(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Home, tx)),
+            )
+            .item(
+                MenuItem::new("Media")
+                    .key("menu-media")
+                    .icon(&ic::LAYOUT_GRID)
+                    .on_select_tx(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Media, tx)),
+            )
+            .item(
+                MenuItem::new("Browser")
+                    .key("menu-browser")
+                    .icon(&ic::GLOBE)
+                    .on_select_tx(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Browser, tx)),
+            )
+            .separator()
+            .item(
+                MenuItem::new("Settings")
+                    .key("menu-settings")
+                    .icon(&ic::SETTINGS)
+                    .on_select_tx(|s: &mut AppState, tx: &mut Tx| {
+                        s.navigate(Route::Settings(SettingsTab::General), tx);
+                    }),
+            )
+            .item(
+                MenuItem::new("Open Downloads")
+                    .key("menu-downloads")
+                    .icon(&ic::FOLDER)
+                    .on_select(|s: &mut AppState| {
+                        s.open_overlay = None;
+                        let dir = cache::resolve_downloads_dir(s.config.override_root_opt());
+                        if let Err(e) = cache::open_folder_sync(&dir) {
+                            s.show_toast(e, true);
+                        }
+                    }),
+            )
+            .separator()
+            .item(
+                MenuItem::new("Quit PPSidecar")
+                    .key("menu-quit")
+                    .icon(&ic::X)
+                    .on_select_tx(|s: &mut AppState, tx: &mut Tx| {
+                        s.shared.exiting.store(true, Ordering::Relaxed);
+                        tx.quit();
+                    }),
+            )
+            .build(k, overlays)
+    });
+
+    let sidebar_btn = IconButton::new(&ic::PANEL_LEFT)
+        .label("Toggle sidebar")
+        .help(if s.sidebar_open {
+            "Hide sidebar and show pinned bar"
+        } else {
+            "Show sidebar and hide pinned bar"
+        })
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .pressed(s.sidebar_open)
+        .on_press(|s: &mut AppState| {
+            s.sidebar_open = !s.sidebar_open;
+        })
+        .build(k)
+        .key("title-sidebar-btn");
+
+    // Interactive OpenCode breadcrumbs with the user's adapted logo mark.
+    let mut breadcrumb = row()
+        .key("breadcrumbs")
+        .grow(1.0)
+        .min_w(0.0)
+        .clip_x()
+        .center_y()
+        .gap(2.0)
+        .pl(2.0);
+
+    match s.route {
+        Route::Home => {
+            breadcrumb = breadcrumb
+                .child(
+                    row()
+                        .key("crumb-root")
+                        .role("button")
+                        .label("PPSidecar")
+                        .help("Go to Home")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .h(22.0)
+                        .px(4.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .hover(k.c.hover)
+                        .press(k.c.pressed)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Home, tx))
+                        .child(icon_glyph(&ic::PPSIDECAR_LOGO, 14.0, k.c.text_base))
+                        .child(text("PPSidecar").font(p.ui()).color(k.c.text_muted).a11y_hidden()),
+                )
+                .child(crumb_sep(p))
+                .child(crumb_link(
+                    p,
+                    "crumb-home",
+                    "Home",
+                    "Home",
+                    true,
+                    |s, tx| s.navigate(Route::Home, tx),
+                ));
+        }
+        Route::Media => {
+            breadcrumb = breadcrumb
+                .child(
+                    row()
+                        .key("crumb-root")
+                        .role("button")
+                        .label("PPSidecar")
+                        .help("Go to Home")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .h(22.0)
+                        .px(4.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .hover(k.c.hover)
+                        .press(k.c.pressed)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Home, tx))
+                        .child(icon_glyph(&ic::PPSIDECAR_LOGO, 14.0, k.c.text_base))
+                        .child(text("PPSidecar").font(p.ui()).color(k.c.text_muted).a11y_hidden()),
+                )
+                .child(crumb_sep(p))
+                .child(crumb_link(
+                    p,
+                    "crumb-media",
+                    "Media",
+                    "Media",
+                    true,
+                    |s, tx| s.navigate(Route::Media, tx),
+                ));
+        }
+        Route::Browser => {
+            breadcrumb = breadcrumb
+                .child(
+                    row()
+                        .key("crumb-root")
+                        .role("button")
+                        .label("PPSidecar")
+                        .help("Go to Home")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .h(22.0)
+                        .px(4.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .hover(k.c.hover)
+                        .press(k.c.pressed)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Home, tx))
+                        .child(icon_glyph(&ic::PPSIDECAR_LOGO, 14.0, k.c.text_base))
+                        .child(text("PPSidecar").font(p.ui()).color(k.c.text_muted).a11y_hidden()),
+                )
+                .child(crumb_sep(p))
+                .child(crumb_link(
+                    p,
+                    "crumb-browser",
+                    "Browser",
+                    "Browser",
+                    true,
+                    |s, tx| s.navigate(Route::Browser, tx),
+                ));
+        }
+        Route::Settings(tab) => {
+            breadcrumb = breadcrumb
+                .child(
+                    IconButton::new(&ic::PPSIDECAR_LOGO)
+                        .label("Home")
+                        .help("Go to Home")
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Home, tx))
+                        .build(k)
+                        .key("crumb-root"),
+                )
+                .child(crumb_sep(p))
+                .child(crumb_link(
+                    p,
+                    "crumb-settings",
+                    "Settings",
+                    "Go to General settings",
+                    false,
+                    |s, tx| s.navigate(Route::Settings(SettingsTab::General), tx),
+                ))
+                .child(crumb_sep(p))
+                .child(crumb_link(
+                    p,
+                    "crumb-settings-tab",
+                    tab.label(),
+                    tab.label(),
+                    true,
+                    |_, _| {},
+                ));
+        }
+    }
+
+    let pin_btn = IconButton::new(if s.config.always_on_top { &ic::PIN } else { &ic::PIN_OFF })
+        .label(if s.config.always_on_top { "Unpin window" } else { "Pin window" })
+        .help(if s.config.always_on_top {
+            "Disable always on top"
+        } else {
+            "Keep window always on top"
+        })
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .pressed(s.config.always_on_top)
+        .on_press(|s: &mut AppState| {
+            let next = !s.config.always_on_top;
+            s.set_pinned(next);
+            s.show_toast(
+                if next {
+                    "Always on top enabled"
+                } else {
+                    "Always on top disabled"
+                },
+                false,
+            );
+        })
+        .build(k)
+        .key("win-pin");
+
+    let mut right_actions = row().center_y().gap(2.0);
+    // Only show dock controls when Adobe Premiere Pro is actively open.
+    if s.premiere_open {
+        let (dock_ic, dock_tip) = match s.config.dock_mode {
+            DockMode::Off => (&ic::PANEL_RIGHT_CLOSE, "Dock to Premiere Pro (Right)"),
+            DockMode::Right => (&ic::PANEL_RIGHT_CLOSE, "Collapse docked strip"),
+            DockMode::Left => (&ic::PANEL_LEFT_CLOSE, "Collapse docked strip"),
+        };
+        let dock_btn = IconButton::new(dock_ic)
+            .label("Dock to Premiere")
+            .help(dock_tip)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .pressed(s.config.dock_mode != DockMode::Off)
+            .on_press(|s: &mut AppState| {
+                if s.config.dock_mode == DockMode::Off {
+                    s.set_dock_mode(DockMode::Right);
+                    s.show_toast("Docked to Premiere Pro (Right)", false);
+                } else {
+                    s.set_collapsed(true);
+                }
+            })
+            .build(k)
+            .key("win-dock");
+        right_actions = right_actions.child(dock_btn);
+    }
+    right_actions = right_actions.child(pin_btn);
+
+    let pad_right = if insets.trailing > 0.0 {
+        insets.trailing + 4.0
+    } else {
+        8.0
+    };
+    let pad_left = if insets.leading > 0.0 {
+        insets.leading + 4.0
+    } else {
+        8.0
+    };
+
+    row()
+        .key("titlebar")
+        .w_full()
+        .h(TITLEBAR_H)
+        .pl(pad_left)
+        .pr(pad_right)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .fill(k.c.bg_base)
+        .window_drag()
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .gap(2.0)
+                .children(app_menu)
+                .child(sidebar_btn)
+                .child(breadcrumb),
+        )
+        .child(right_actions)
+}
+
+/// Customizable favourite pinned bar (replaces fixed tab bar).
+/// Right-click any tab or empty space to add/remove items.
+pub fn navbar(s: &AppState, p: Paint) -> El {
+    let k = p.k;
+
+    let mut bar = row()
+        .key("navbar")
+        .w_full()
+        .h(NAVBAR_H)
+        .px(10.0)
+        .gap(2.0)
+        .center_y()
+        .fill(k.c.bg_base)
+        .border_sides([0.0, 0.0, p.hair, 0.0], k.c.border_muted)
+        .on_secondary_press(|s: &mut AppState, pt, _| {
+            s.open_overlay = None;
+            s.pin_ctx_menu = Some((None, pt));
+        });
+
+    for tab in &s.config.pinned_tabs {
+        let tab = *tab;
+        let target = tab_route(tab);
+        let active = match (s.route, target) {
+            (Route::Settings(_), Route::Settings(_)) => true,
+            (a, b) => a == b,
+        };
+        bar = bar.child(
+            row()
+                .key(format!("nav-{}", tab.key_suffix()))
+                .role("tab")
+                .label(tab.label())
+                .help(tab_tooltip(tab))
+                .checked(active)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(24.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.navigate(target, tx);
+                })
+                .on_secondary_press(move |s: &mut AppState, pt, _| {
+                    s.open_overlay = None;
+                    s.pin_ctx_menu = Some((Some(tab), pt));
+                })
+                .child(icon_glyph(
+                    tab_icon(tab),
+                    14.0,
+                    if active { k.c.icon_base } else { k.c.icon_muted },
+                ))
+                .child(
+                    text(tab.label())
+                        .font(p.label())
+                        .color(if active { k.c.text_base } else { k.c.text_muted })
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    bar
+}
+
+/// Optional OpenCode-style left navigation rail toggled via the top-left sidebar icon.
+pub fn left_rail(s: &AppState, p: Paint) -> El {
+    let k = p.k;
+
+    let mut rail = col()
+        .key("left-rail")
+        .w(LEFT_RAIL_W)
+        .h_full()
+        .px(8.0)
+        .py(8.0)
+        .gap(2.0)
+        .fill(k.c.bg_base)
+        .border_sides([0.0, p.hair, 0.0, 0.0], k.c.border_muted);
+
+    for tab in PinnedTab::ALL {
+        let target = tab_route(tab);
+        let active = match (s.route, target) {
+            (Route::Settings(_), Route::Settings(_)) => true,
+            (a, b) => a == b,
+        };
+        rail = rail.child(
+            row()
+                .key(format!("rail-{}", tab.key_suffix()))
+                .role("button")
+                .label(tab.label())
+                .help(tab_tooltip(tab))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| s.navigate(target, tx))
+                .on_secondary_press(move |s: &mut AppState, pt, _| {
+                    s.open_overlay = None;
+                    s.pin_ctx_menu = Some((Some(tab), pt));
+                })
+                .child(icon_glyph(
+                    tab_icon(tab),
+                    15.0,
+                    if active { k.c.icon_base } else { k.c.icon_muted },
+                ))
+                .child(
+                    text(tab.label())
+                        .font(p.label())
+                        .color(if active { k.c.text_base } else { k.c.text_muted })
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    rail = rail.child(el().grow(1.0)).child(
+        row()
+            .key("rail-downloads")
+            .role("button")
+            .label("Downloads")
+            .help("Open Downloads folder in Explorer")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .on_press(|s: &mut AppState| {
+                let dir = cache::resolve_downloads_dir(s.config.override_root_opt());
+                if let Err(e) = cache::open_folder_sync(&dir) {
+                    s.show_toast(e, true);
+                }
+            })
+            .child(icon_glyph(&ic::FOLDER, 15.0, k.c.icon_muted))
+            .child(
+                text("Downloads")
+                    .font(p.ui())
+                    .color(k.c.text_muted)
+                    .a11y_hidden(),
+            ),
+    );
+
+    rail
+}
+
+/// Startup non-blocking status banner (missing Premiere Pro warning or Bridge install offer).
+pub fn startup_banner(s: &AppState, p: Paint) -> Option<El> {
+    let k = p.k;
+    if !s.premiere_installed && !s.dismiss_ppro_warning {
+        return Some(
+            row()
+                .key("ppro-warning-banner")
+                .w_full()
+                .min_h(34.0)
+                .px(12.0)
+                .py(5.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .fill(k.c.layer_01)
+                .border_sides([0.0, 0.0, p.hair, 0.0], k.c.border_muted)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(icon_glyph(&ic::ALERT_TRIANGLE, 14.0, k.c.warning.icon))
+                        .child(
+                            text("Adobe Premiere Pro not detected")
+                                .font(p.caption())
+                                .color(k.c.text_base),
+                        ),
+                )
+                .child(
+                    IconButton::new(&ic::X)
+                        .label("Dismiss")
+                        .help("Dismiss warning")
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.dismiss_ppro_warning = true)
+                        .build(k)
+                        .key("ppro-warn-dismiss"),
+                ),
+        );
+    }
+
+    if s.premiere_installed && !s.bridge_installed && !s.dismiss_bridge_offer {
+        return Some(
+            row()
+                .key("bridge-offer-banner")
+                .w_full()
+                .min_h(36.0)
+                .px(12.0)
+                .py(5.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .fill(k.c.layer_01)
+                .border_sides([0.0, 0.0, p.hair, 0.0], k.c.border_muted)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(icon_glyph(&ic::PUZZLE, 14.0, k.c.icon_base))
+                        .child(
+                            text("Premiere Bridge not installed")
+                                .font(p.caption())
+                                .color(k.c.text_base),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(
+                            Button::new("Install")
+                                .variant(ButtonVariant::Contrast)
+                                .control_size(ControlSize::Small)
+                                .help("Install Premiere Pro CEP Bridge")
+                                .on_press(|s: &mut AppState| s.install_premiere_bridge())
+                                .build(k)
+                                .key("bridge-offer-install"),
+                        )
+                        .child(
+                            IconButton::new(&ic::X)
+                                .label("Dismiss")
+                                .help("Dismiss")
+                                .variant(IconButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press(|s: &mut AppState| s.dismiss_bridge_offer = true)
+                                .build(k)
+                                .key("bridge-offer-dismiss"),
+                        ),
+                ),
+        );
+    }
+
+    None
+}
+
+/// Right-click context menu for adding/removing items on the pinned bar.
+pub fn pin_context_menu(s: &AppState, p: Paint, overlays: &mut Vec<El>) {
+    let Some((target_opt, pt)) = s.pin_ctx_menu else {
+        return;
+    };
+    let mut menu = rune_kit::context_menu("pin-ctx-menu", el().key("pin-ctx-anchor"), Some(pt))
+        .label("Pinned bar")
+        .on_close(|s: &mut AppState| s.pin_ctx_menu = None);
+
+    if let Some(target) = target_opt {
+        let pinned = s.config.is_tab_pinned(target);
+        let lbl = if pinned {
+            format!("Unpin {}", target.label())
+        } else {
+            format!("Pin {}", target.label())
+        };
+        let ic_ref = if pinned { &ic::PIN_OFF } else { &ic::PIN };
+        menu = menu
+            .item(
+                MenuItem::new(lbl)
+                    .key("pin-ctx-target")
+                    .icon(ic_ref)
+                    .on_select(move |s: &mut AppState| {
+                        s.set_pinned_tab(target, !pinned);
+                        s.pin_ctx_menu = None;
+                    }),
+            )
+            .separator();
+    }
+
+    for tab in PinnedTab::ALL {
+        let is_pinned = s.config.is_tab_pinned(tab);
+        let ic_ref = if is_pinned {
+            &ic::CHECK_CIRCLE_2
+        } else {
+            &ic::PLUS
+        };
+        menu = menu.item(
+            MenuItem::new(tab.label())
+                .key(format!("pin-ctx-{}", tab.key_suffix()))
+                .icon(ic_ref)
+                .on_select(move |s: &mut AppState| {
+                    s.toggle_pinned_tab(tab);
+                    s.pin_ctx_menu = None;
+                }),
+        );
+    }
+
+    let _ = menu.build(p.k, overlays);
+}
+
+pub fn collapsed_strip(s: &AppState, p: Paint) -> El {
+    let k = p.k;
+    let is_left = s.config.dock_mode == DockMode::Left;
+    let arrow = if is_left {
+        &ic::CHEVRON_RIGHT
+    } else {
+        &ic::CHEVRON_LEFT
+    };
+    let mut strip = col()
+        .key("collapsed-strip")
+        .w_full()
+        .h_full()
+        .py(12.0)
+        .items_center()
+        .justify_between()
+        .fill(k.c.bg_base)
+        .cursor(Cursor::Pointer)
+        .help("Expand PPSidecar")
+        .on_press(|s: &mut AppState| s.set_collapsed(false));
+
+    if is_left {
+        strip = strip
+            .pl(12.0)
+            .border_sides([0.0, p.hair, 0.0, 0.0], k.c.border_muted);
+    } else {
+        strip = strip
+            .pr(12.0)
+            .border_sides([0.0, 0.0, 0.0, p.hair], k.c.border_muted);
+    }
+
+    strip
+        .child(icon_glyph(&ic::PPSIDECAR_LOGO, 16.0, k.c.icon_base))
+        .child(icon_glyph(arrow, 16.0, k.c.icon_muted))
+        .child(icon_glyph(&ic::SETTINGS, 14.0, k.c.icon_faint))
+}
+
+pub fn toast_overlay(s: &AppState, p: Paint) -> Option<El> {
+    let (msg, is_err, _) = s.toast.as_ref()?;
+    let k = p.k;
+    let (ic_ref, ic_col) = if *is_err {
+        (&ic::ALERT_CIRCLE, k.c.danger.icon)
+    } else {
+        (&ic::CHECK_CIRCLE_2, k.c.success.icon)
+    };
+    Some(
+        row()
+            .key("toast")
+            .pin(Some(14.0), None, Some(14.0), Some(14.0))
+            .h(32.0)
+            .px(12.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.md)
+            .fill(k.c.layer_02)
+            .border(p.hair, k.c.border_base)
+            .child(icon_glyph(ic_ref, 14.0, ic_col))
+            .child(text(msg.clone()).font(p.caption()).color(k.c.text_base)),
+    )
+}
