@@ -364,47 +364,40 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
         .build(k)
         .key("win-pin");
 
-    let palette_btn = IconButton::new(&ic::COMMAND)
-        .label("Command palette")
-        .help("Open command palette (Ctrl+K)")
-        .variant(IconButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
-        .on_press(|s: &mut AppState| s.open_palette())
-        .build(k)
-        .key("win-palette");
-
-    let mut right_actions = row().center_y().gap(2.0).child(palette_btn);
+    let mut right_actions = row().center_y().gap(2.0);
     // Only show dock controls when a supported editing host is actively open.
     if s.premiere_open {
         let host = s.host_label;
-        let dock_tip = match s.config.dock_mode {
-            DockMode::Off => format!("Dock to {host} (Right)"),
-            DockMode::Right | DockMode::Left => "Collapse docked strip".to_string(),
+        let is_docked = s.config.dock_mode != DockMode::Off;
+        let dock_tip = if is_docked {
+            format!("Undock from {host} (disable docked sidebar)")
+        } else {
+            format!("Dock to {host} (Right)")
         };
         let dock_ic = match s.config.dock_mode {
             DockMode::Left => &ic::PANEL_LEFT_CLOSE,
             _ => &ic::PANEL_RIGHT_CLOSE,
         };
         let dock_btn = IconButton::new(dock_ic)
-            .label("Dock to host")
+            .label(if is_docked { "Undock from host" } else { "Dock to host" })
             .help(dock_tip)
             .variant(IconButtonVariant::Ghost)
             .control_size(ControlSize::Regular)
-            .pressed(s.config.dock_mode != DockMode::Off)
+            .pressed(is_docked)
             .on_press(|s: &mut AppState| {
+                let host = s.host_label;
                 if s.config.dock_mode == DockMode::Off {
-                    let host = s.host_label;
                     s.set_dock_mode(DockMode::Right);
                     s.show_toast(format!("Docked to {host} (Right)"), false);
                 } else {
-                    s.set_collapsed(true);
+                    s.set_dock_mode(DockMode::Off);
+                    s.show_toast(format!("Undocked from {host}"), false);
                 }
             })
             .build(k)
             .key("win-dock");
         right_actions = right_actions.child(dock_btn);
     }
-    right_actions = right_actions.child(pin_btn);
 
     let pad_right = if insets.trailing > 0.0 {
         insets.trailing + 4.0
@@ -435,16 +428,20 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
                 .center_y()
                 .gap(2.0)
                 .children(app_menu)
+                .child(pin_btn)
                 .child(sidebar_btn)
                 .child(breadcrumb),
         )
         .child(right_actions)
 }
 
-/// Customizable favourite pinned bar (replaces fixed tab bar).
-/// Right-click any tab or empty space to add/remove items.
+/// Customizable favourites bar. Hold and drag items to reorder; right-click to customize.
 pub fn navbar(s: &AppState, p: Paint) -> El {
     let k = p.k;
+    let display = s.config.favourites_display;
+    let show_icon = display.show_icon();
+    let show_text = display.show_text();
+    let slot_w = if show_text { 74.0 } else { 30.0 };
 
     let mut bar = row()
         .key("navbar")
@@ -460,49 +457,111 @@ pub fn navbar(s: &AppState, p: Paint) -> El {
             s.pin_ctx_menu = Some((None, pt));
         });
 
-    for tab in &s.config.pinned_tabs {
+    for (idx, tab) in s.config.pinned_tabs.iter().enumerate() {
         let tab = *tab;
         let target = tab_route(tab);
         let active = match (s.route, target) {
             (Route::Settings(_), Route::Settings(_)) => true,
             (a, b) => a == b,
         };
-        bar = bar.child(
-            row()
-                .key(format!("nav-{}", tab.key_suffix()))
-                .role("tab")
-                .label(tab.label())
-                .help(tab_tooltip(tab))
-                .checked(active)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .h(24.0)
-                .px(8.0)
-                .gap(6.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
-                .hover(k.c.hover)
-                .press(k.c.pressed)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.navigate(target, tx);
-                })
-                .on_secondary_press(move |s: &mut AppState, pt, _| {
-                    s.open_overlay = None;
-                    s.pin_ctx_menu = Some((Some(tab), pt));
-                })
-                .child(icon_glyph(
-                    tab_icon(tab),
-                    14.0,
-                    if active { k.c.icon_base } else { k.c.icon_muted },
-                ))
-                .child(
-                    text(tab.label())
-                        .font(p.label())
-                        .color(if active { k.c.text_base } else { k.c.text_muted })
-                        .a11y_hidden(),
-                ),
-        );
+        let is_dragging = s.nav_drag.as_ref().is_some_and(|(t, _, _)| *t == tab);
+        let is_lifted = is_dragging
+            || s.nav_lifted == Some(tab)
+            || s.nav_hold
+                .is_some_and(|(t, since)| t == tab && since.elapsed().as_millis() >= 1000);
+        let mut chip = row()
+            .key(format!("nav-{}", tab.key_suffix()))
+            .role("tab")
+            .label(tab.label())
+            .help(format!("{} · Hold 1s & drag to reorder", tab_tooltip(tab)))
+            .checked(active)
+            .focusable(true)
+            .cursor(if is_lifted { Cursor::Grabbing } else { Cursor::Pointer })
+            .h(24.0)
+            .px(if show_text { 8.0 } else { 6.0 })
+            .gap(if show_icon && show_text { 6.0 } else { 0.0 })
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(if is_lifted {
+                k.c.layer_03
+            } else if active {
+                k.c.layer_02
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                if is_lifted { p.hair } else { 0.0 },
+                if is_lifted { k.c.border_base } else { Color::TRANSPARENT },
+            )
+            .mt(if is_lifted { -2.0 } else { 0.0 })
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.nav_hold = None;
+                s.nav_lifted = None;
+                s.navigate(target, tx);
+            })
+            .on_secondary_press(move |s: &mut AppState, pt, _| {
+                s.open_overlay = None;
+                s.pin_ctx_menu = Some((Some(tab), pt));
+            })
+            .on_drag(move |s: &mut AppState, drag, _| {
+                if drag.cancelled {
+                    if let Some((_, _, orig)) = s.nav_drag.take() {
+                        s.config.pinned_tabs = orig;
+                    }
+                    s.nav_hold = None;
+                    s.nav_lifted = None;
+                    return;
+                }
+                let (_, since) = *s
+                    .nav_hold
+                    .get_or_insert_with(|| (tab, std::time::Instant::now()));
+                if since.elapsed().as_millis() >= 1000 || drag.dx.abs() >= 10.0 {
+                    s.nav_lifted = Some(tab);
+                    let (_, start_idx, _) = s.nav_drag.get_or_insert_with(|| {
+                        let cur_idx = s
+                            .config
+                            .pinned_tabs
+                            .iter()
+                            .position(|t| *t == tab)
+                            .unwrap_or(idx);
+                        (tab, cur_idx, s.config.pinned_tabs.clone())
+                    });
+                    let start = *start_idx;
+                    let len = s.config.pinned_tabs.len();
+                    if len > 1 {
+                        let delta_slots = (drag.dx / slot_w).round() as isize;
+                        let dest =
+                            (start as isize + delta_slots).clamp(0, len as isize - 1) as usize;
+                        s.config.move_pinned_tab(tab, dest);
+                    }
+                }
+                if drag.phase == rune::Phase::Up {
+                    s.nav_drag = None;
+                    s.nav_hold = None;
+                    s.nav_lifted = None;
+                    s.save_config();
+                }
+            });
+
+        if show_icon {
+            chip = chip.child(icon_glyph(
+                tab_icon(tab),
+                14.0,
+                if active { k.c.icon_base } else { k.c.icon_muted },
+            ));
+        }
+        if show_text {
+            chip = chip.child(
+                text(tab.label())
+                    .font(p.label())
+                    .color(if active { k.c.text_base } else { k.c.text_muted })
+                    .a11y_hidden(),
+            );
+        }
+
+        bar = bar.child(chip);
     }
 
     bar
@@ -758,7 +817,7 @@ pub fn pin_context_menu(s: &AppState, p: Paint, overlays: &mut Vec<El>) {
         return;
     };
     let mut menu = rune_kit::context_menu("pin-ctx-menu", el().key("pin-ctx-anchor"), Some(pt))
-        .label("Pinned bar")
+        .label("Favourites bar")
         .on_close(|s: &mut AppState| s.pin_ctx_menu = None);
 
     if let Some(target) = target_opt {
@@ -803,7 +862,7 @@ pub fn pin_context_menu(s: &AppState, p: Paint, overlays: &mut Vec<El>) {
     let _ = menu.build(p.k, overlays);
 }
 
-pub fn collapsed_strip(s: &AppState, p: Paint) -> El {
+pub fn collapsed_strip(s: &AppState, p: Paint, zoom: f32) -> El {
     let k = p.k;
     let is_left = s.config.dock_mode == DockMode::Left;
     let arrow = if is_left {
@@ -811,11 +870,17 @@ pub fn collapsed_strip(s: &AppState, p: Paint) -> El {
     } else {
         &ic::CHEVRON_LEFT
     };
-    let mut strip = col()
+    let strip_w = (crate::platform::docking::STRIP_WIDTH as f32 / zoom.max(0.5)).max(34.0);
+    let host = s.host_label;
+
+    let mut strip_col = col()
         .key("collapsed-strip")
-        .w_full()
+        .w(strip_w)
         .h_full()
-        .py(12.0)
+        .px(4.0)
+        // Clear the 38pt titlebar caption hit-zone so clicking the logo never hits close.
+        .pt(44.0)
+        .pb(16.0)
         .items_center()
         .justify_between()
         .fill(k.c.bg_base)
@@ -824,33 +889,65 @@ pub fn collapsed_strip(s: &AppState, p: Paint) -> El {
         .on_press(|s: &mut AppState| s.set_collapsed(false));
 
     if is_left {
-        strip = strip
-            .pl(12.0)
-            .border_sides([0.0, p.hair, 0.0, 0.0], k.c.border_muted);
+        strip_col = strip_col.border_sides([0.0, p.hair, 0.0, 0.0], k.c.border_muted);
     } else {
-        strip = strip
-            .pr(12.0)
-            .border_sides([0.0, 0.0, 0.0, p.hair], k.c.border_muted);
+        strip_col = strip_col.border_sides([0.0, 0.0, 0.0, p.hair], k.c.border_muted);
     }
 
-    strip
-        .child(icon_glyph(&ic::PPSIDECAR_LOGO, 16.0, k.c.icon_base))
-        .child(icon_glyph(arrow, 16.0, k.c.icon_muted))
-        .child(icon_glyph(&ic::SETTINGS, 14.0, k.c.icon_faint))
+    let undock_btn = IconButton::new(&ic::X)
+        .label("Disable docking")
+        .help(format!("Undock from {host}"))
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut AppState| {
+            let host = s.host_label;
+            s.set_dock_mode(DockMode::Off);
+            s.show_toast(format!("Undocked from {host}"), false);
+        })
+        .build(k)
+        .key("strip-undock-btn");
+
+    strip_col = strip_col
+        .child(
+            el().w_full()
+                .h(24.0)
+                .center()
+                .child(icon_glyph(&ic::PPSIDECAR_LOGO, 16.0, k.c.icon_base)),
+        )
+        .child(
+            el().w_full()
+                .h(28.0)
+                .center()
+                .child(icon_glyph(arrow, 16.0, k.c.icon_muted)),
+        )
+        .child(el().w_full().h(26.0).center().child(undock_btn));
+
+    // Anchor the narrow strip column to the on-screen window edge so icons never center
+    // across the full hidden expanded width or clip into Windows 11 rounded corners.
+    let mut wrap = row().w_full().h_full().fill(k.c.bg_base);
+    if is_left {
+        wrap = wrap.justify_end();
+    }
+    wrap.child(strip_col)
 }
 
 pub fn toast_overlay(s: &AppState, p: Paint) -> Option<El> {
-    let (msg, is_err, _) = s.toast.as_ref()?;
+    let (msg, is_err, shown_at) = s.toast.as_ref()?;
     let k = p.k;
     let (ic_ref, ic_col) = if *is_err {
         (&ic::ALERT_CIRCLE, k.c.danger.icon)
     } else {
         (&ic::CHECK_CIRCLE_2, k.c.success.icon)
     };
+    // 800ms cubic ease-out slide-up & fade-in animation.
+    let t = (shown_at.elapsed().as_secs_f32() / 0.8).clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let y_offset = (1.0 - ease) * 18.0;
+    let bottom_px = 14.0 - y_offset;
     Some(
         row()
             .key("toast")
-            .pin(Some(14.0), None, Some(14.0), Some(14.0))
+            .pin(Some(14.0), None, Some(14.0), Some(bottom_px))
             .h(32.0)
             .px(12.0)
             .gap(8.0)
@@ -858,6 +955,7 @@ pub fn toast_overlay(s: &AppState, p: Paint) -> Option<El> {
             .radius(k.radius.md)
             .fill(k.c.layer_02)
             .border(p.hair, k.c.border_base)
+            .opacity(ease)
             .child(icon_glyph(ic_ref, 14.0, ic_col))
             .child(text(msg.clone()).font(p.caption()).color(k.c.text_base)),
     )

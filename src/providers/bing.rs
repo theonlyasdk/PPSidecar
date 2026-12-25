@@ -1,12 +1,14 @@
+use super::guard::{GuardError, RequestGuard};
 use super::{
-    BROWSER_UA, CacheState, MediaItem, decode_html_entities, get_text_with_retry,
-    infer_alpha_hint, infer_format, is_challenge, make_id,
+    BROWSER_UA, CacheState, MediaItem, decode_html_entities, infer_alpha_hint, infer_format,
+    make_id,
 };
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     if idx >= s.len() {
@@ -39,28 +41,45 @@ struct BingMeta {
 
 pub async fn search(
     client: &Client,
+    guard: &RequestGuard,
     query: &str,
     gifs_only: bool,
+    transparent_only: bool,
     page: u32,
-) -> Result<(Vec<MediaItem>, bool), String> {
+) -> Result<(Vec<MediaItem>, bool), GuardError> {
     let filter = if gifs_only {
         "&qft=+filterui:photo-animatedgif"
+    } else if transparent_only {
+        "&qft=+filterui:photo-transparent"
     } else {
         ""
+    };
+    let effective_query = if transparent_only && !gifs_only && !query.to_lowercase().contains("png") {
+        format!("{query} png")
+    } else {
+        query.to_string()
     };
     let first = page.saturating_mul(35);
     let url = format!(
         "https://www.bing.com/images/async?q={}&first={first}&count=35&adlt=moderate{filter}",
-        urlencoding::encode(query)
+        urlencoding::encode(&effective_query)
     );
-    let (status, html) =
-        get_text_with_retry(client, &url, BROWSER_UA, "text/html,application/xhtml+xml").await?;
-    if is_challenge(status, &html) {
-        return Ok((vec![], true));
+    let fetched = guard
+        .get_text(
+            client,
+            "bing",
+            &url,
+            BROWSER_UA,
+            "text/html,application/xhtml+xml",
+            &[],
+            Duration::from_millis(1200),
+            4 * 1024 * 1024,
+        )
+        .await?;
+    if !(200..300).contains(&fetched.status) {
+        return Err(GuardError::Network(format!("HTTP {}", fetched.status)));
     }
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}"));
-    }
+    let html = fetched.body;
 
     static TILE_RE: OnceLock<Regex> = OnceLock::new();
     static SIZE_RE: OnceLock<Regex> = OnceLock::new();

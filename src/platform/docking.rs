@@ -1,7 +1,7 @@
 use crate::config::DockMode;
 use std::time::{Duration, Instant};
 
-pub const STRIP_WIDTH: i32 = 32;
+pub const STRIP_WIDTH: i32 = 42;
 pub const EDGE_OVERHANG: i32 = 12;
 pub const SLIDE_ANIM_MS: f64 = 240.0;
 pub const DEFAULT_EXPANDED_WIDTH: i32 = 460;
@@ -24,16 +24,18 @@ pub fn ease_out_cubic(t: f64) -> f64 {
 
 pub type RectTuple = (i32, i32, i32, i32);
 
-/// Computes `(window_rect_xywh, visible_rect_ltrb)` in physical desktop pixels.
-/// Keeps the native window at `expanded_width + EDGE_OVERHANG` so content never reflows
-/// while sliding; only the on-screen portion moves into/out of Premiere's edge.
-pub fn compute_dock_rect(
+/// Computes `(window_rect_xywh, visible_rect_ltrb, has_edge_overhang)` in physical desktop pixels.
+/// Only applies `EDGE_OVERHANG` when the host window is flush against the monitor edge so floating
+/// windows never show an empty edge gap. When fully collapsed, shrinks the window to the strip
+/// width so it never bleeds into empty desktop space or adjacent monitors.
+pub fn compute_dock_rect_with_monitor(
     ppro_rect: RectTuple,
+    monitor_rect: Option<RectTuple>,
     scale: f64,
     mode: DockMode,
     logical_expanded_width: i32,
     expand_progress: f64,
-) -> Option<(RectTuple, RectTuple)> {
+) -> Option<(RectTuple, RectTuple, bool)> {
     if mode == DockMode::Off {
         return None;
     }
@@ -41,18 +43,32 @@ pub fn compute_dock_rect(
     let top_inset = (34.0 * scale).round() as i32;
     let min_h = (260.0 * scale).round() as i32;
     let strip_px = ((STRIP_WIDTH as f64) * scale).round() as i32;
-    let overhang_px = ((EDGE_OVERHANG as f64) * scale).round() as i32;
     let margin_px = (80.0 * scale).round() as i32;
     let exp_px = ((logical_expanded_width as f64) * scale).round() as i32;
+
+    let edge_flush = match (mode, monitor_rect) {
+        (DockMode::Right, Some((_, _, mr, _))) => (mr - r).abs() <= 8,
+        (DockMode::Left, Some((ml, _, _, _))) => (l - ml).abs() <= 8,
+        _ => false,
+    };
+    let overhang_px = if edge_flush {
+        ((EDGE_OVERHANG as f64) * scale).round() as i32
+    } else {
+        0
+    };
 
     let y = t + top_inset;
     let h = (b - y).max(min_h);
     let max_vis_w = (r - l - margin_px).max(strip_px);
     let full_vis_w = exp_px.min(max_vis_w);
-    let win_w = full_vis_w + overhang_px;
 
     let p = expand_progress.clamp(0.0, 1.0);
     let cur_vis_w = (strip_px as f64 + (full_vis_w - strip_px) as f64 * p).round() as i32;
+    let win_w = if p <= 0.001 {
+        strip_px + overhang_px
+    } else {
+        full_vis_w + overhang_px
+    };
 
     let (x, vis_l, vis_r) = if mode == DockMode::Left {
         let wx = l + cur_vis_w - win_w;
@@ -62,7 +78,26 @@ pub fn compute_dock_rect(
         (wx, r - cur_vis_w, r)
     };
 
-    Some(((x, y, win_w, h), (vis_l, y, vis_r, y + h)))
+    Some(((x, y, win_w, h), (vis_l, y, vis_r, y + h), edge_flush))
+}
+
+#[cfg(test)]
+pub fn compute_dock_rect(
+    ppro_rect: RectTuple,
+    scale: f64,
+    mode: DockMode,
+    logical_expanded_width: i32,
+    expand_progress: f64,
+) -> Option<(RectTuple, RectTuple)> {
+    compute_dock_rect_with_monitor(
+        ppro_rect,
+        Some(ppro_rect),
+        scale,
+        mode,
+        logical_expanded_width,
+        expand_progress,
+    )
+    .map(|(w, v, _)| (w, v))
 }
 
 pub struct SlideAnimator {
@@ -159,7 +194,21 @@ mod tests {
 
         let (win_l, vis_l) = compute_dock_rect(ppro, 1.0, DockMode::Left, 460, 0.0).unwrap();
         assert_eq!(vis_l, (100, 34, 100 + STRIP_WIDTH, 1080));
-        assert_eq!(win_l.2, 460 + EDGE_OVERHANG);
+        assert_eq!(win_l.2, STRIP_WIDTH + EDGE_OVERHANG);
+
+        // Floating host window (not flush with monitor edge) gets zero overhang & exact strip width
+        let mon = (0, 0, 2560, 1440);
+        let float_host = (400, 100, 1800, 1100);
+        let (win_f, _, flush_f) =
+            compute_dock_rect_with_monitor(float_host, Some(mon), 1.0, DockMode::Right, 460, 1.0)
+                .unwrap();
+        assert!(!flush_f);
+        assert_eq!(win_f.2, 460);
+        let (win_fc, _, flush_fc) =
+            compute_dock_rect_with_monitor(float_host, Some(mon), 1.0, DockMode::Right, 460, 0.0)
+                .unwrap();
+        assert!(!flush_fc);
+        assert_eq!(win_fc.2, STRIP_WIDTH);
     }
 
     #[test]

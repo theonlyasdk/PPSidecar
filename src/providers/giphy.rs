@@ -1,25 +1,37 @@
-use super::{
-    BROWSER_UA, CacheState, MediaItem, get_text_with_retry, is_challenge, make_id, slugify_query,
-};
+use super::guard::{GuardError, RequestGuard};
+use super::{BROWSER_UA, CacheState, MediaItem, make_id, slugify_query};
 use regex::Regex;
 use reqwest::Client;
 use std::collections::HashSet;
 use std::sync::OnceLock;
+use std::time::Duration;
 
-pub async fn search(client: &Client, query: &str) -> Result<(Vec<MediaItem>, bool), String> {
+pub async fn search(
+    client: &Client,
+    guard: &RequestGuard,
+    query: &str,
+) -> Result<(Vec<MediaItem>, bool), GuardError> {
     let slug = slugify_query(query);
     if slug.is_empty() {
         return Ok((vec![], false));
     }
     let url = format!("https://giphy.com/search/{slug}");
-    let (status, html) =
-        get_text_with_retry(client, &url, BROWSER_UA, "text/html,application/xhtml+xml").await?;
-    if is_challenge(status, &html) {
-        return Ok((vec![], true));
+    let fetched = guard
+        .get_text(
+            client,
+            "giphy",
+            &url,
+            BROWSER_UA,
+            "text/html,application/xhtml+xml",
+            &[],
+            Duration::from_millis(1200),
+            3 * 1024 * 1024,
+        )
+        .await?;
+    if !(200..300).contains(&fetched.status) {
+        return Err(GuardError::Network(format!("HTTP {}", fetched.status)));
     }
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}"));
-    }
+    let html = fetched.body;
 
     static GIPHY_RE: OnceLock<Regex> = OnceLock::new();
     let re = GIPHY_RE.get_or_init(|| {

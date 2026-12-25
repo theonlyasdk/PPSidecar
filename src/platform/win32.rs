@@ -52,6 +52,51 @@ mod imp {
         fn GetWindowTextW(hwnd: *mut c_void, buf: *mut u16, max_count: i32) -> i32;
         fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        fn MonitorFromWindow(hwnd: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(hmon: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+    pub fn monitor_rect(hwnd: *mut c_void) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if hmon.is_null() {
+                return None;
+            }
+            let mut mi = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let r = mi.rc_work;
+                Some((r.left, r.top, r.right, r.bottom))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn window_title(hwnd: *mut c_void) -> String {
+        unsafe {
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len <= 0 {
+                return String::new();
+            }
+            OsString::from_wide(&buf[..len as usize])
+                .to_string_lossy()
+                .to_string()
+        }
     }
 
     #[link(name = "dwmapi")]
@@ -294,14 +339,32 @@ mod imp {
                     if GetWindowRect(hwnd, &mut r) != 0 {
                         let w = (r.right - r.left).max(0) as i64;
                         let h = (r.bottom - r.top).max(0) as i64;
-                        let area = if IsIconic(hwnd) != 0 { 1 } else { w * h };
-                        if IsIconic(hwnd) != 0 || (w >= 400 && h >= 300) {
-                            let best = &mut *(lparam as *mut SearchBest);
-                            if area > best.area {
-                                best.area = area;
-                                best.hwnd = hwnd;
-                                best.host = host;
+                        let minimized = IsIconic(hwnd) != 0;
+                        // Skip splash screens, popups, and DaVinci Resolve's centered Project
+                        // Manager (Start Page) dialog so docking only attaches to real workspaces.
+                        if !minimized {
+                            if w < 800 || h < 500 {
+                                return 1;
                             }
+                            if host == HostApp::DaVinciResolve {
+                                let title_low = window_title(hwnd).to_lowercase();
+                                if title_low.contains("project manager") {
+                                    return 1;
+                                }
+                                if let Some((ml, _, mr, _)) = monitor_rect(hwnd) {
+                                    let mon_w = (mr - ml).max(1) as i64;
+                                    if w * 10 < mon_w * 7 {
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                        let area = if minimized { 1 } else { w * h };
+                        let best = &mut *(lparam as *mut SearchBest);
+                        if area > best.area {
+                            best.area = area;
+                            best.hwnd = hwnd;
+                            best.host = host;
                         }
                     }
                 }
@@ -897,6 +960,7 @@ mod imp {
     pub fn window_dpi_scale(_: *mut c_void) -> f64 { 1.0 }
     pub fn window_rect(_: *mut c_void) -> Option<(i32, i32, i32, i32)> { None }
     pub fn extended_window_rect(_: *mut c_void) -> Option<(i32, i32, i32, i32)> { None }
+    pub fn monitor_rect(_: *mut c_void) -> Option<(i32, i32, i32, i32)> { None }
     pub fn set_window_rect(_: *mut c_void, _: i32, _: i32, _: i32, _: i32) {}
     pub fn is_minimized(_: *mut c_void) -> bool { false }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -95,6 +95,7 @@ pub fn overlay(s: &AppState, p: Paint) -> El {
         .w_full()
         .max_h(300.0)
         .scroll(ScrollSpec::default())
+        .scroll_edge_fade(16.0)
         .gap(2.0);
 
     if items.is_empty() {

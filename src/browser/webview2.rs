@@ -107,6 +107,74 @@ mod imp {
     window.addEventListener("pointerup", cleanup, true);
     window.addEventListener("pointercancel", cleanup, true);
   }, true);
+
+  // Custom OpenCode-styled right-click menu + Save to editor bin.
+  let ppsMenu = null;
+  function closePpsMenu() {
+    if (ppsMenu && ppsMenu.parentNode) ppsMenu.parentNode.removeChild(ppsMenu);
+    ppsMenu = null;
+  }
+  function makeItem(label, onClick) {
+    const el = document.createElement("button");
+    el.type = "button";
+    el.textContent = label;
+    el.style.cssText = "display:flex;align-items:center;width:100%;height:28px;padding:0 10px;border:0;border-radius:5px;background:transparent;color:#f3f3f3;font:500 12px/1 'Inter',system-ui,sans-serif;text-align:left;cursor:pointer;white-space:nowrap;";
+    el.addEventListener("mouseenter", () => el.style.background = "rgba(255,255,255,0.08)");
+    el.addEventListener("mouseleave", () => el.style.background = "transparent");
+    el.addEventListener("click", (ev) => { ev.stopPropagation(); closePpsMenu(); onClick(); });
+    return el;
+  }
+  function makeSep() {
+    const s = document.createElement("div");
+    s.style.cssText = "height:1px;margin:4px 6px;background:rgba(255,255,255,0.08);";
+    return s;
+  }
+  document.addEventListener("contextmenu", function (e) {
+    e.preventDefault();
+    closePpsMenu();
+    const img = findImg(e.target);
+    const link = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+    const menu = document.createElement("div");
+    menu.style.cssText = "position:fixed;z-index:2147483647;min-width:190px;padding:4px;border-radius:8px;background:#18181b;border:1px solid rgba(255,255,255,0.12);box-shadow:0 10px 28px rgba(0,0,0,0.45);";
+    if (img) {
+      const src = img.currentSrc || img.src || "";
+      const title = (img.alt || document.title || "web-image").trim().slice(0, 80);
+      menu.appendChild(makeItem("Save image to editor bin", () => {
+        if (src.startsWith("data:image/") || src.startsWith("blob:")) {
+          const b64 = src.startsWith("data:image/") ? src : imgToBase64(img);
+          if (b64) postHost({ kind: "save-to-bin", url: null, dataBase64: b64, title });
+        } else {
+          postHost({ kind: "save-to-bin", url: src, dataBase64: imgToBase64(img), title });
+        }
+      }));
+      if (src) menu.appendChild(makeItem("Copy image URL", () => navigator.clipboard && navigator.clipboard.writeText(src)));
+      menu.appendChild(makeSep());
+    }
+    if (link && link.href) {
+      menu.appendChild(makeItem("Open link", () => { window.location.href = link.href; }));
+      menu.appendChild(makeItem("Copy link URL", () => navigator.clipboard && navigator.clipboard.writeText(link.href)));
+      menu.appendChild(makeSep());
+    }
+    menu.appendChild(makeItem("Back", () => history.back()));
+    menu.appendChild(makeItem("Forward", () => history.forward()));
+    menu.appendChild(makeItem("Reload", () => location.reload()));
+    menu.appendChild(makeSep());
+    menu.appendChild(makeItem("Copy page URL", () => navigator.clipboard && navigator.clipboard.writeText(location.href)));
+    document.documentElement.appendChild(menu);
+    const mw = menu.offsetWidth || 200;
+    const mh = menu.offsetHeight || 160;
+    const x = Math.min(e.clientX, Math.max(8, window.innerWidth - mw - 8));
+    const y = Math.min(e.clientY, Math.max(8, window.innerHeight - mh - 8));
+    menu.style.left = x + "px";
+    menu.style.top = y + "px";
+    ppsMenu = menu;
+  }, true);
+  document.addEventListener("pointerdown", function (e) {
+    if (ppsMenu && !ppsMenu.contains(e.target)) closePpsMenu();
+  }, true);
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") closePpsMenu();
+  }, true);
 })();
 "#;
 
@@ -612,6 +680,15 @@ mod imp {
                                         &ev_msg,
                                         &wk_msg,
                                     );
+                                } else if msg.kind == "save-to-bin" {
+                                    handle_save_to_bin_message(
+                                        msg,
+                                        &root_msg,
+                                        &http_msg,
+                                        &rt_msg,
+                                        &ev_msg,
+                                        &wk_msg,
+                                    );
                                 }
                             }
                         }
@@ -693,6 +770,76 @@ mod imp {
                     &mut dl_token,
                 )
             };
+        }
+    }
+
+    fn handle_save_to_bin_message(
+        msg: HostMsg,
+        override_root: &Arc<Mutex<Option<String>>>,
+        http: &reqwest::Client,
+        rt: &tokio::runtime::Handle,
+        events: &Arc<Mutex<Vec<BrowserEvent>>>,
+        waker: &Option<rune::Waker>,
+    ) {
+        let title = msg
+            .title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "web-image".into());
+        let root_opt = override_root.lock().ok().and_then(|g| g.clone());
+        let dl_dir = cache::resolve_downloads_dir(root_opt.as_deref());
+        let _ = std::fs::create_dir_all(&dl_dir);
+        let http = http.clone();
+
+        let saved = rt.block_on(async move {
+            if let Some(url) = msg.url.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Ok(res) = cache::ensure_cached(
+                    &http,
+                    cache::CacheRequest {
+                        sub_module: "BrowserDrops".into(),
+                        url: url.to_string(),
+                        thumb_url: None,
+                        title: title.clone(),
+                        width: 0,
+                        height: 0,
+                        source: "browser".into(),
+                        query: "browser".into(),
+                        override_root: root_opt.clone(),
+                        max_cache_bytes: 500 * 1024 * 1024,
+                    },
+                )
+                .await
+                {
+                    return Ok(res.local_path);
+                }
+            }
+            if let Some(b64) = msg.data_base64.as_deref().filter(|s| !s.trim().is_empty()) {
+                return cache::cache_base64_image(b64, &title, root_opt.as_deref())
+                    .await
+                    .map(|r| r.local_path);
+            }
+            Err("Could not save image".into())
+        });
+
+        match saved {
+            Ok(local_path) => {
+                let src = PathBuf::from(&local_path);
+                let suggested = src
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image.png")
+                    .to_string();
+                let target = cache::unique_download_path(&dl_dir, &suggested);
+                let final_path = if std::fs::copy(&src, &target).is_ok() {
+                    target
+                } else {
+                    src
+                };
+                if let Some(item) = cache::enqueue_premiere_import(&dl_dir, &final_path, true) {
+                    push_event(events, waker, BrowserEvent::DownloadFinished(item));
+                }
+            }
+            Err(e) => push_event(events, waker, BrowserEvent::Error(e)),
         }
     }
 

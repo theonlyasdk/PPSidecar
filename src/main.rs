@@ -11,8 +11,8 @@ mod state;
 mod ui;
 
 use crate::platform::docking::{
-    EDGE_OVERHANG, MAX_EXPANDED_WIDTH, MIN_EXPANDED_WIDTH, SlideAnimator, compute_dock_rect,
-    update_hover_collapse,
+    EDGE_OVERHANG, MAX_EXPANDED_WIDTH, MIN_EXPANDED_WIDTH, SlideAnimator,
+    compute_dock_rect_with_monitor, update_hover_collapse,
 };
 use crate::platform::tray::{self, TrayAction};
 use crate::platform::win32;
@@ -112,6 +112,7 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
             if mode == config::DockMode::Off || !is_ppro_open {
                 if shared.dock_attached.swap(false, Ordering::Relaxed) {
                     shared.collapsed.store(false, Ordering::Relaxed);
+                    shared.has_edge_overhang.store(false, Ordering::Relaxed);
                     handle.wake();
                 }
                 animator.reset_expanded();
@@ -218,9 +219,13 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
             let exp_w = shared.expanded_width.load(Ordering::Relaxed);
             if let Some(ppro_rect) = win32::extended_window_rect(ppro_hwnd) {
                 let scale = win32::window_dpi_scale(ppro_hwnd);
-                if let Some((rect, vis_rect)) =
-                    compute_dock_rect(ppro_rect, scale, mode, exp_w, anim_cur)
+                let mon_rect = win32::monitor_rect(ppro_hwnd);
+                if let Some((rect, vis_rect, edge_flush)) =
+                    compute_dock_rect_with_monitor(ppro_rect, mon_rect, scale, mode, exp_w, anim_cur)
                 {
+                    if shared.has_edge_overhang.swap(edge_flush, Ordering::Relaxed) != edge_flush {
+                        handle.wake();
+                    }
                     let needs_move = shared
                         .dock_rt
                         .lock()
@@ -392,6 +397,11 @@ fn main() {
                 s.route = Route::Home;
                 s.home_search_focused = true;
             }),
+            ("home-ac", |s| {
+                s.route = Route::Home;
+                s.config.recent_images = vec!["christmas".into(), "film grain overlay".into(), "arrow png".into()];
+                s.home_search_focused = true;
+            }),
             ("media", |s| {
                 s.route = Route::Media;
                 s.search_mode = config::SearchMode::Images;
@@ -486,6 +496,43 @@ fn main() {
             ("notes", |s| {
                 s.route = Route::Notes;
             }),
+            ("notes-tabs", |s| {
+                s.route = Route::Notes;
+                for i in 2..=7 {
+                    let id = s.notes.create_note();
+                    s.notes.active_mut().title = format!("Note {i}");
+                    s.notes.active_id = id;
+                }
+                if let Some(n) = s.notes.active() {
+                    s.note_title_edit = rune::TextEdit::new(n.title.clone());
+                    s.note_body_edit = rune::TextEdit::new("- 1sdsd");
+                }
+            }),
+            ("notes-del-dialog", |s| {
+                s.route = Route::Notes;
+                s.request_delete_note(&s.notes.active_id.clone());
+            }),
+            ("notes-md", |s| {
+                s.route = Route::Notes;
+                s.notes.create_note();
+                s.note_title_edit = rune::TextEdit::new("Edit Checklist");
+                s.note_body_edit = rune::TextEdit::new("# Video Plan\n\n**Hook:** Open with reaction GIF\n\n- [x] Cut A-roll\n- [ ] Add *overlays* & `LUT`\n- [ ] Export 4K\n\n> Keep intro under 5 seconds\n");
+                s.autosave_active_note();
+                s.note_view_mode = crate::state::NoteViewMode::Split;
+            }),
+            ("notes-preview", |s| {
+                s.route = Route::Notes;
+                s.note_title_edit = rune::TextEdit::new("Edit Checklist");
+                s.note_body_edit = rune::TextEdit::new("# Video Plan\n\n**Hook:** Open with reaction GIF\n\n- [x] Cut A-roll\n- [ ] Add *overlays* & `LUT`\n- [ ] Export 4K\n\n> Keep intro under 5 seconds\n");
+                s.note_view_mode = crate::state::NoteViewMode::Preview;
+            }),
+            ("collapsed-strip", |s| {
+                s.premiere_open = true;
+                s.dock_attached = true;
+                s.config.dock_mode = config::DockMode::Right;
+                s.collapsed_ui = true;
+                s.shared.collapsed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }),
             ("palette", |s| {
                 s.route = Route::Home;
                 s.palette_open = true;
@@ -494,6 +541,38 @@ fn main() {
             ("settings", |s| {
                 s.premiere_open = true;
                 s.route = Route::Settings(SettingsTab::General);
+            }),
+            ("settings-sources", |s| {
+                s.route = Route::Settings(SettingsTab::Sources);
+                s.provider_health.insert(
+                    "google".into(),
+                    crate::providers::guard::ProviderHealth {
+                        state: crate::providers::guard::HealthState::Throttled,
+                        last_count: 0,
+                        cooldown_until_unix: crate::providers::guard::now_unix() + 1800,
+                        consecutive_throttles: 1,
+                        last_ok_unix: 0,
+                        message: Some("Bot/verification challenge detected — paused".into()),
+                    },
+                );
+                s.provider_health.insert(
+                    "bing".into(),
+                    crate::providers::guard::ProviderHealth {
+                        state: crate::providers::guard::HealthState::Ok,
+                        last_count: 42,
+                        cooldown_until_unix: 0,
+                        consecutive_throttles: 0,
+                        last_ok_unix: crate::providers::guard::now_unix(),
+                        message: None,
+                    },
+                );
+                s.config.custom_pages.push(crate::config::CustomPageSource {
+                    id: "demo1".into(),
+                    label: "Texture Archive".into(),
+                    url: "https://example.com/free-textures".into(),
+                    enabled: true,
+                    match_all: false,
+                });
             }),
             ("settings-browser", |s| {
                 s.route = Route::Settings(SettingsTab::Browser);
@@ -565,6 +644,7 @@ fn main() {
 
     let handle = app.handle();
     let mut state = AppState::new(cfg, shared, http, tokio_rt);
+    state.persist_config = !is_headless;
     state.app_handle = Some(handle);
 
     app.with_state(state).run();

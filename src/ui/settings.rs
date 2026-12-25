@@ -1,5 +1,6 @@
 use crate::cache;
-use crate::config::{self, DockMode, PinnedTab, UI_SCALE_PRESETS};
+use crate::config::{self, DockMode, FavouritesDisplay, MediaViewMode, PinnedTab, UI_SCALE_PRESETS};
+use crate::providers::{self, ProviderCategory, guard::{HealthState, format_cooldown, now_unix}};
 use crate::state::{AppState, Route, SettingsTab};
 use crate::ui::components::{Paint, format_bytes, icon_glyph, setting_row, settings_section, switch_row};
 use crate::ui::icons as ic;
@@ -24,7 +25,7 @@ pub fn view(
     let pane = if q.is_empty() {
         match tab {
             SettingsTab::General => general_pane(s, p, overlays),
-            SettingsTab::Sources => sources_pane(s, p),
+            SettingsTab::Sources => sources_pane(s, p, overlays),
             SettingsTab::Browser => browser_pane(s, p, overlays),
             SettingsTab::Storage => storage_pane(s, p, overlays),
             SettingsTab::About => about_pane(s, p),
@@ -85,6 +86,7 @@ pub fn view(
             .min_w(0.0)
             .h_full()
             .scroll(ScrollSpec::default())
+            .scroll_edge_fade(18.0)
             .fill(k.c.surface_base)
             .padding(12.0)
             .gap(12.0)
@@ -97,8 +99,9 @@ pub fn view(
         let rail_w = s.config.settings_rail_width.clamp(108.0, 280.0);
         let splitter = el()
             .key("settings-rail-splitter")
-            .w(5.0)
+            .w(p.hair)
             .h_full()
+            .fill(k.c.border_muted)
             .cursor(Cursor::ResizeEw)
             .help("Drag to resize sidebar")
             .on_drag(|s: &mut AppState, drag, _| {
@@ -115,13 +118,7 @@ pub fn view(
                 if drag.phase == rune::Phase::Up {
                     s.settings_rail_drag_start = None;
                 }
-            })
-            .child(
-                el().w(p.hair)
-                    .h_full()
-                    .fill(k.c.border_muted)
-                    .a11y_hidden(),
-            );
+            });
 
         row()
             .key("settings-view")
@@ -255,45 +252,102 @@ fn dock_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
 }
 
 fn hotkey_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
-    let options: Vec<&'static str> = config::HOTKEY_PRESETS.iter().map(|(_, l)| *l).collect();
-    let current = config::hotkey_label(&s.config.global_hotkey);
-    Select::new("hotkey-select", &options)
+    let mut options: Vec<&'static str> = config::HOTKEY_PRESETS.iter().map(|(_, l)| *l).collect();
+    options.push("Custom…");
+    let current_owned = config::hotkey_label(&s.config.global_hotkey);
+    let sel = Select::new("hotkey-select", &options)
         .label("Toggle shortcut")
         .appearance(SelectAppearance::Inline)
-        .current(Some(current))
+        .current(Some(current_owned.as_str()))
         .open(s.is_overlay_open("hotkey-select"))
         .on_toggle(|s: &mut AppState| s.toggle_overlay("hotkey-select"))
         .on_close(|s: &mut AppState| s.open_overlay = None)
         .on_choose(|s: &mut AppState, v, _| {
-            let chord = config::hotkey_chord(v);
-            s.set_global_hotkey(chord);
+            if v == "Custom…" {
+                s.shortcut_recording = true;
+            } else {
+                let chord = config::hotkey_chord(v);
+                s.set_global_hotkey(&chord);
+            }
+            s.open_overlay = None;
+        })
+        .build(p.k, overlays);
+    row()
+        .gap(6.0)
+        .center_y()
+        .child(if s.shortcut_recording {
+            Button::new("Press keys…")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .help("Press modifier + key (Esc to cancel)")
+                .on_press(|s: &mut AppState| s.shortcut_recording = false)
+                .build(p.k)
+                .key("hotkey-rec-cancel")
+        } else {
+            sel
+        })
+}
+
+fn favourites_display_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
+    let options: Vec<&'static str> = FavouritesDisplay::ALL.iter().map(|d| d.label()).collect();
+    let current = s.config.favourites_display.label();
+    Select::new("fav-display-select", &options)
+        .label("Favourites bar display")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(current))
+        .open(s.is_overlay_open("fav-display-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("fav-display-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            s.set_favourites_display(FavouritesDisplay::from_label(v));
+            s.open_overlay = None;
+        })
+        .build(p.k, overlays)
+}
+
+fn media_view_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
+    let options: Vec<&'static str> = MediaViewMode::ALL.iter().map(|m| m.label()).collect();
+    let current = s.config.media_view_mode.label();
+    Select::new("media-view-select", &options)
+        .label("Media view mode")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(current))
+        .open(s.is_overlay_open("media-view-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("media-view-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            s.set_media_view_mode(MediaViewMode::from_label(v));
             s.open_overlay = None;
         })
         .build(p.k, overlays)
 }
 
 fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
-    let pinned_rows: Vec<El> = PinnedTab::ALL
-        .into_iter()
-        .map(|tab| {
-            let pinned = s.config.is_tab_pinned(tab);
-            let sw = Switch::new(pinned)
-                .web()
-                .key(format!("pin-sw-{}", tab.key_suffix()))
-                .label(tab.label())
-                .hide_label()
-                .on_toggle(move |s: &mut AppState| s.toggle_pinned_tab(tab))
-                .build(p.k);
-            let ic_ref = match tab {
-                PinnedTab::Home => &ic::HOME,
-                PinnedTab::Media => &ic::LAYOUT_GRID,
-                PinnedTab::Notes => &ic::NOTEBOOK_PEN,
-                PinnedTab::Browser => &ic::GLOBE,
-                PinnedTab::Settings => &ic::SETTINGS,
-            };
-            setting_row(p, &format!("pin-row-{}", tab.key_suffix()), Some(ic_ref), tab.label(), sw)
-        })
-        .collect();
+    let mut pinned_rows: Vec<El> = vec![setting_row(
+        p,
+        "fav-display-row",
+        Some(&ic::EYE),
+        "Display",
+        favourites_display_select(s, p, overlays),
+    )];
+    pinned_rows.extend(PinnedTab::ALL.into_iter().map(|tab| {
+        let pinned = s.config.is_tab_pinned(tab);
+        let sw = Switch::new(pinned)
+            .web()
+            .key(format!("pin-sw-{}", tab.key_suffix()))
+            .label(tab.label())
+            .hide_label()
+            .on_toggle(move |s: &mut AppState| s.toggle_pinned_tab(tab))
+            .build(p.k);
+        let ic_ref = match tab {
+            PinnedTab::Home => &ic::HOME,
+            PinnedTab::Media => &ic::LAYOUT_GRID,
+            PinnedTab::Notes => &ic::NOTEBOOK_PEN,
+            PinnedTab::Browser => &ic::GLOBE,
+            PinnedTab::Settings => &ic::SETTINGS,
+        };
+        setting_row(p, &format!("pin-row-{}", tab.key_suffix()), Some(ic_ref), tab.label(), sw)
+    }));
 
     let mut root = col()
         .w_full()
@@ -302,15 +356,24 @@ fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
             p,
             "appearance-sec",
             "Appearance",
-            [setting_row(
-                p,
-                "zoom-row",
-                Some(&ic::ZOOM_IN),
-                "Zoom",
-                zoom_select(s, p, overlays),
-            )],
+            [
+                setting_row(
+                    p,
+                    "zoom-row",
+                    Some(&ic::ZOOM_IN),
+                    "Zoom",
+                    zoom_select(s, p, overlays),
+                ),
+                setting_row(
+                    p,
+                    "media-view-row",
+                    Some(&ic::LAYOUT_GRID),
+                    "Media view",
+                    media_view_select(s, p, overlays),
+                ),
+            ],
         ))
-        .child(settings_section(p, "pinned-sec", "Pinned bar", pinned_rows))
+        .child(settings_section(p, "pinned-sec", "Favourites bar", pinned_rows))
         .child(settings_section(
             p,
             "window-sec",
@@ -403,36 +466,478 @@ fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
     root
 }
 
-fn sources_pane(s: &AppState, p: Paint) -> El {
-    let providers = [
-        ("bing", &ic::SEARCH, "Bing"),
-        ("openverse", &ic::IMAGE, "Openverse"),
-        ("wikimedia", &ic::GLOBE, "Wikimedia"),
-        ("tenor", &ic::FILM, "Tenor"),
-        ("giphy", &ic::SPARKLES, "Giphy"),
-    ];
+fn provider_icon(id: &str) -> &'static Icon {
+    match id {
+        "bing" | "duckduckgo" | "yahoo" | "google" => &ic::SEARCH,
+        "tenor" | "giphy" => &ic::FILM,
+        "wallhaven" | "flickr" | "pexels" | "pixabay" | "unsplash" => &ic::IMAGE,
+        "nasa" | "inaturalist" => &ic::SPARKLES,
+        "wikimedia" | "openverse" | "archive" => &ic::GLOBE,
+        "artic" | "cleveland" | "vam" => &ic::LAYERS,
+        _ => &ic::GLOBE,
+    }
+}
 
-    settings_section(
-        p,
-        "sources-card",
-        "Media Providers",
-        providers.into_iter().map(|(id, ic_ref, label)| {
-            let enabled = s.config.is_provider_enabled(id);
-            let id_owned = id.to_string();
+fn source_health_control(s: &AppState, p: Paint, id: &str, missing_key: bool) -> Option<El> {
+    let k = p.k;
+    if missing_key {
+        return Some(
+            Badge::new("Key needed")
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        );
+    }
+    let h = s.provider_health.get(id)?;
+    let now = now_unix();
+    if h.is_cooling_down(now) {
+        let rem = format_cooldown(h.remaining_cooldown_secs(now));
+        let tip = h
+            .message
+            .clone()
+            .unwrap_or_else(|| "Rate-limited — cooling down".into());
+        let id_reset = id.to_string();
+        return Some(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(
+                    el().help(tip)
+                        .child(
+                            Badge::new(format!("Paused · {rem}"))
+                                .variant(BadgeVariant::Subtle)
+                                .build(k),
+                        ),
+                )
+                .child(
+                    IconButton::new(&ic::ROTATE_CW)
+                        .label("Retry now")
+                        .help("Clear local cooldown timer")
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.reset_provider_cooldown(&id_reset))
+                        .build(k)
+                        .key(format!("src-retry-{id}")),
+                ),
+        );
+    }
+    match h.state {
+        HealthState::Ok => Some(
+            Badge::new(format!("{}", h.last_count))
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        ),
+        HealthState::Empty => Some(
+            Badge::new("0")
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        ),
+        HealthState::Error => {
+            let tip = h
+                .message
+                .clone()
+                .unwrap_or_else(|| "Request failed".into());
+            Some(
+                el().help(tip)
+                    .px(4.0)
+                    .child(icon_glyph(&ic::ALERT_TRIANGLE, 13.0, k.c.warning.icon)),
+            )
+        }
+        HealthState::Idle | HealthState::Throttled => None,
+    }
+}
+
+fn provider_row(s: &AppState, p: Paint, id: &str, label: &str, requires_key: bool) -> El {
+    let k = p.k;
+    let enabled = s.config.is_provider_enabled(id);
+    let missing_key = requires_key
+        && s.config
+            .provider_api_keys
+            .get(id)
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true);
+    let id_owned = id.to_string();
+    let sw = Switch::new(enabled)
+        .web()
+        .key(format!("src-sw-{id}"))
+        .label(label)
+        .hide_label()
+        .on_toggle(move |s: &mut AppState| {
+            let next = !s.config.is_provider_enabled(&id_owned);
+            s.config.enabled_providers.insert(id_owned.clone(), next);
+            s.save_config();
+        })
+        .build(k);
+    let health = source_health_control(s, p, id, missing_key);
+    let ctrl = row()
+        .gap(8.0)
+        .center_y()
+        .children(health)
+        .child(sw);
+    setting_row(p, &format!("src-toggle-{id}"), Some(provider_icon(id)), label, ctrl)
+}
+
+fn sources_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
+    let k = p.k;
+    let depth_labels: Vec<&'static str> = config::SEARCH_DEPTH_PRESETS
+        .iter()
+        .map(|(_, l)| *l)
+        .collect();
+    let depth_cur = config::search_depth_label(s.config.search_depth);
+    let depth_select = Select::new("search-depth-select", &depth_labels)
+        .label("Pages per query")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(depth_cur))
+        .open(s.is_overlay_open("search-depth-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("search-depth-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            s.set_search_depth(config::parse_search_depth(v));
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    let now = now_unix();
+    let paused_count = s
+        .provider_health
+        .values()
+        .filter(|h| h.is_cooling_down(now))
+        .count();
+
+    let mut depth_rows = vec![
+        setting_row(
+            p,
+            "src-depth-row",
+            Some(&ic::LAYERS),
+            "Depth",
+            depth_select,
+        ),
+        setting_row(
+            p,
+            "src-cache-row",
+            Some(&ic::HARD_DRIVE),
+            "Search cache (24h)",
+            Button::new("Clear")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .help("Clear cached search results")
+                .on_press(|s: &mut AppState| s.clear_search_cache())
+                .build(k)
+                .key("src-cache-clear-btn"),
+        ),
+    ];
+    if paused_count > 0 {
+        depth_rows.push(setting_row(
+            p,
+            "src-cooldowns-row",
+            Some(&ic::ALERT_TRIANGLE),
+            "Paused sources",
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    Badge::new(format!("{paused_count}"))
+                        .variant(BadgeVariant::Subtle)
+                        .build(k),
+                )
+                .child(
+                    Button::new("Reset")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .help("Clear local cooldown timers")
+                        .on_press(|s: &mut AppState| s.reset_all_cooldowns())
+                        .build(k)
+                        .key("src-cooldowns-reset-btn"),
+                ),
+        ));
+    }
+
+    let make_cat_rows = |cat: ProviderCategory| -> Vec<El> {
+        providers::PROVIDER_DEFS
+            .iter()
+            .filter(|d| d.category == cat)
+            .map(|d| provider_row(s, p, d.id, d.label, d.requires_key))
+            .collect()
+    };
+
+    let api_key_rows: Vec<El> = providers::PROVIDER_DEFS
+        .iter()
+        .filter(|d| d.category == ProviderCategory::ApiKeys)
+        .filter_map(|d| {
+            let edit = s.api_key_edits.get(d.id)?;
+            let id_change = d.id.to_string();
+            let id_blur = d.id.to_string();
+            let id_sub = d.id.to_string();
+            let id_edit = d.id.to_string();
+            let input = TextInput::new(edit)
+                .width(None)
+                .placeholder("Optional API key…")
+                .on_edit(move |s: &mut AppState| {
+                    s.api_key_edits
+                        .entry(id_edit.clone())
+                        .or_insert_with(|| rune::TextEdit::new(""))
+                })
+                .on_change(move |s: &mut AppState, _| s.apply_provider_api_key(&id_change))
+                .on_blur(move |s: &mut AppState, _| s.apply_provider_api_key(&id_blur))
+                .on_submit(move |s: &mut AppState, _| s.apply_provider_api_key(&id_sub))
+                .build(k)
+                .key(format!("src-key-{}", d.id));
+            let enabled = s.config.is_provider_enabled(d.id);
+            let id_sw = d.id.to_string();
             let sw = Switch::new(enabled)
                 .web()
-                .key(format!("src-sw-{id}"))
-                .label(label)
+                .key(format!("src-sw-{}", d.id))
+                .label(d.label)
                 .hide_label()
                 .on_toggle(move |s: &mut AppState| {
-                    let next = !s.config.is_provider_enabled(&id_owned);
-                    s.config.enabled_providers.insert(id_owned.clone(), next);
+                    let next = !s.config.is_provider_enabled(&id_sw);
+                    s.config.enabled_providers.insert(id_sw.clone(), next);
                     s.save_config();
                 })
-                .build(p.k);
-            setting_row(p, &format!("src-toggle-{id}"), Some(ic_ref), label, sw)
-        }),
-    )
+                .build(k);
+            Some(
+                col()
+                    .key(format!("src-api-row-{}", d.id))
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .center_y()
+                            .justify_between()
+                            .child(
+                                row()
+                                    .gap(10.0)
+                                    .center_y()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(icon_glyph(provider_icon(d.id), 14.0, k.c.icon_muted))
+                                    .child(text(d.label).font(p.label()).color(k.c.text_base)),
+                            )
+                            .child(sw),
+                    )
+                    .child(input),
+            )
+        })
+        .collect();
+
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(settings_section(p, "src-depth-sec", "Search Depth", depth_rows))
+        .child(settings_section(
+            p,
+            "src-web-sec",
+            "Web Search",
+            make_cat_rows(ProviderCategory::WebSearch),
+        ))
+        .child(settings_section(
+            p,
+            "src-open-sec",
+            "Open Libraries & Media",
+            make_cat_rows(ProviderCategory::OpenLibraries),
+        ))
+        .child(settings_section(
+            p,
+            "src-gif-sec",
+            "GIFs",
+            make_cat_rows(ProviderCategory::Gifs),
+        ))
+        .child(settings_section(
+            p,
+            "src-keys-sec",
+            "Optional API Keys",
+            api_key_rows,
+        ))
+        .child(custom_pages_section(s, p))
+}
+
+fn custom_pages_section(s: &AppState, p: Paint) -> El {
+    let k = p.k;
+    let notice = row()
+        .key("custom-pages-login-notice")
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+        .child(icon_glyph(&ic::INFO, 13.0, k.c.warning.icon))
+        .child(
+            text("Only paste public web pages that do not require a login.")
+                .font(p.caption())
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+
+    let url_input = TextInput::new(&s.custom_page_url_edit)
+        .width(None)
+        .leading_icon(&ic::GLOBE)
+        .leading_icon_size(13.0)
+        .placeholder("https://example.com/gallery (no login required)")
+        .on_edit(|s: &mut AppState| &mut s.custom_page_url_edit)
+        .on_submit(|s: &mut AppState, _| s.add_custom_page())
+        .build(k)
+        .key("custom-page-url-input");
+
+    let label_input = TextInput::new(&s.custom_page_label_edit)
+        .width(Some(110.0))
+        .placeholder("Label (opt.)")
+        .on_edit(|s: &mut AppState| &mut s.custom_page_label_edit)
+        .on_submit(|s: &mut AppState, _| s.add_custom_page())
+        .build(k)
+        .key("custom-page-label-input");
+
+    let add_btn = Button::new("Add")
+        .variant(ButtonVariant::Contrast)
+        .icon(&ic::PLUS)
+        .control_size(ControlSize::Small)
+        .help("Add a public web page without login")
+        .on_press(|s: &mut AppState| s.add_custom_page())
+        .build(k)
+        .key("custom-page-add-btn");
+
+    let mut form_rows = vec![
+        col()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
+            .child(notice)
+            .child(url_input)
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .justify_between()
+                    .child(label_input)
+                    .child(add_btn),
+            )
+            .children(s.custom_page_error.as_ref().map(|err| {
+                text(err.clone())
+                    .font(p.caption())
+                    .color(k.c.warning.icon)
+                    .wrap()
+            })),
+    ];
+
+    for cp in &s.config.custom_pages {
+        let id_tog = cp.id.clone();
+        let id_del = cp.id.clone();
+        let id_mode = cp.id.clone();
+        let url_open = cp.url.clone();
+        let cid = format!("custom_{}", cp.id);
+        let health = source_health_control(s, p, &cid, false);
+        let sw = Switch::new(cp.enabled)
+            .web()
+            .key(format!("cp-sw-{}", cp.id))
+            .label(cp.label.clone())
+            .hide_label()
+            .on_toggle(move |s: &mut AppState| s.toggle_custom_page(&id_tog))
+            .build(k);
+
+        let mode_btn = Button::new(if cp.match_all { "All" } else { "Match" })
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help(if cp.match_all {
+                "Include all images from this page on searches"
+            } else {
+                "Only include images matching search keywords"
+            })
+            .on_press(move |s: &mut AppState| s.toggle_custom_page_match_all(&id_mode))
+            .build(k)
+            .key(format!("cp-mode-{}", cp.id));
+
+        form_rows.push(
+            col()
+                .key(format!("cp-row-{}", cp.id))
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(8.0)
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            el().grow(1.0)
+                                .min_w(0.0)
+                                .clip_x()
+                                .child(
+                                    text(cp.label.clone())
+                                        .font(p.label())
+                                        .color(k.c.text_base),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(4.0)
+                                .center_y()
+                                .children(health)
+                                .child(sw),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            el().grow(1.0)
+                                .min_w(0.0)
+                                .clip_x()
+                                .child(
+                                    text(cp.url.clone())
+                                        .font(p.caption())
+                                        .color(k.c.text_muted),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(2.0)
+                                .center_y()
+                                .child(mode_btn)
+                                .child(
+                                    IconButton::new(&ic::EXTERNAL_LINK)
+                                        .label("Open in Browser")
+                                        .help("Open page in built-in Browser")
+                                        .variant(IconButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                            s.open_url_in_browser(&url_open, tx);
+                                        })
+                                        .build(k)
+                                        .key(format!("cp-open-{}", cp.id)),
+                                )
+                                .child(
+                                    IconButton::new(&ic::TRASH_2)
+                                        .label("Remove")
+                                        .help("Remove custom web page")
+                                        .variant(IconButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |s: &mut AppState| s.remove_custom_page(&id_del))
+                                        .build(k)
+                                        .key(format!("cp-del-{}", cp.id)),
+                                ),
+                        ),
+                ),
+        );
+    }
+
+    settings_section(p, "src-custom-sec", "Custom Web Pages", form_rows)
 }
 
 fn browser_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
@@ -582,13 +1087,14 @@ fn storage_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
         .build(k)
         .key("storage-root-input");
 
-    let root_row = row()
-        .key("storage-root-row")
+    let root_section = col()
+        .key("storage-root-card")
         .w_full()
-        .padding(10.0)
-        .center_y()
-        .child(el().grow(1.0).min_w(0.0).child(root_input));
+        .gap(6.0)
+        .child(text("Storage root").font(p.micro()).color(k.c.text_muted))
+        .child(root_input);
 
+    let items_word = if total_files == 1 { "item" } else { "items" };
     let bridge_btn = Button::new(if s.bridge_installed { "Reinstall" } else { "Install" })
         .variant(if s.bridge_installed {
             ButtonVariant::Neutral
@@ -600,11 +1106,19 @@ fn storage_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
         .on_press(|s: &mut AppState| s.install_premiere_bridge())
         .build(k)
         .key("bridge-install-btn");
+    let bridge_ext_label = if s.bridge_installed {
+        match &s.bridge_version {
+            Some(v) => format!("Premiere Bridge Extension (v{v})"),
+            None => "Premiere Bridge Extension".to_string(),
+        }
+    } else {
+        "Premiere Bridge Extension".to_string()
+    };
 
     col()
         .w_full()
         .gap(12.0)
-        .child(settings_section(p, "storage-root-card", "Storage root", [root_row]))
+        .child(root_section)
         .child(settings_section(
             p,
             "storage-cache-card",
@@ -615,9 +1129,12 @@ fn storage_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                     "cache-summary",
                     Some(&ic::HARD_DRIVE),
                     "Cached media",
-                    Badge::new(format!("{total_files} · {}", format_bytes(total_bytes)))
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
+                    Badge::new(format!(
+                        "{total_files} {items_word}, {}",
+                        format_bytes(total_bytes)
+                    ))
+                    .variant(BadgeVariant::Subtle)
+                    .build(k),
                 ),
                 setting_row(
                     p,
@@ -664,7 +1181,7 @@ fn storage_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
         .child(settings_section(
             p,
             "storage-bridge-card",
-            "Premiere Bridge",
+            "Bridge Extensions",
             [
                 switch_row(
                     p,
@@ -678,15 +1195,7 @@ fn storage_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                     p,
                     "br-bridge-row",
                     Some(&ic::PUZZLE),
-                    if s.bridge_installed {
-                        match &s.bridge_version {
-                            Some(v) => format!("Extension (v{v})"),
-                            None => "Extension (installed)".to_string(),
-                        }
-                    } else {
-                        "Extension".to_string()
-                    }
-                    .as_str(),
+                    bridge_ext_label.as_str(),
                     bridge_btn,
                 ),
             ],
@@ -825,19 +1334,37 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
     let matches = |terms: &[&str]| terms.iter().any(|t| t.to_lowercase().contains(q));
 
     // Appearance
-    if matches(&["zoom", "scale", "appearance", "ui size"]) {
+    if matches(&["zoom", "scale", "appearance", "ui size", "bento", "cards", "media view", "grid", "masonry"]) {
         sections.push(settings_section(
             p,
             "sr-appearance",
             "Appearance",
-            [setting_row(p, "sr-zoom", Some(&ic::ZOOM_IN), "Zoom", zoom_select(s, p, overlays))],
+            [
+                setting_row(p, "sr-zoom", Some(&ic::ZOOM_IN), "Zoom", zoom_select(s, p, overlays)),
+                setting_row(
+                    p,
+                    "sr-media-view",
+                    Some(&ic::LAYOUT_GRID),
+                    "Media view",
+                    media_view_select(s, p, overlays),
+                ),
+            ],
         ));
     }
 
-    // Pinned bar (per-row match)
+    // Favourites bar (per-row match)
     let mut pinned_rows = Vec::new();
+    if matches(&["favourites bar", "favorites bar", "pinned bar", "display", "icon only", "text only", "visibility"]) {
+        pinned_rows.push(setting_row(
+            p,
+            "sr-fav-display",
+            Some(&ic::EYE),
+            "Display",
+            favourites_display_select(s, p, overlays),
+        ));
+    }
     for tab in PinnedTab::ALL {
-        if matches(&["pinned bar", "tab", tab.label()]) {
+        if matches(&["favourites bar", "favorites bar", "pinned bar", "tab", tab.label()]) {
             let sw = Switch::new(s.config.is_tab_pinned(tab))
                 .web()
                 .key(format!("sr-pin-sw-{}", tab.key_suffix()))
@@ -855,7 +1382,7 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
         }
     }
     if !pinned_rows.is_empty() {
-        sections.push(settings_section(p, "sr-pinned", "Pinned bar", pinned_rows));
+        sections.push(settings_section(p, "sr-pinned", "Favourites bar", pinned_rows));
     }
 
     // Window (per-row match)
@@ -941,40 +1468,18 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
         }
     }
 
-    // Media Sources (per-row match)
+    // Media Sources (per-row match across all 19 registered providers + custom web pages)
     let mut source_rows = Vec::new();
-    for (id, ic_ref, label) in [
-        ("bing", &ic::SEARCH, "Bing"),
-        ("openverse", &ic::IMAGE, "Openverse"),
-        ("wikimedia", &ic::GLOBE, "Wikimedia"),
-        ("tenor", &ic::FILM, "Tenor"),
-        ("giphy", &ic::SPARKLES, "Giphy"),
-    ] {
-        if matches(&[id, label, "sources", "providers", "media"]) {
-            let enabled = s.config.is_provider_enabled(id);
-            let id_owned = id.to_string();
-            let sw = Switch::new(enabled)
-                .web()
-                .key(format!("sr-src-sw-{id}"))
-                .label(label)
-                .hide_label()
-                .on_toggle(move |s: &mut AppState| {
-                    let next = !s.config.is_provider_enabled(&id_owned);
-                    s.config.enabled_providers.insert(id_owned.clone(), next);
-                    s.save_config();
-                })
-                .build(p.k);
-            source_rows.push(setting_row(
-                p,
-                &format!("sr-src-{id}"),
-                Some(ic_ref),
-                label,
-                sw,
-            ));
+    for def in providers::PROVIDER_DEFS {
+        if matches(&[def.id, def.label, "sources", "providers", "media", "api key"]) {
+            source_rows.push(provider_row(s, p, def.id, def.label, def.requires_key));
         }
     }
     if !source_rows.is_empty() {
         sections.push(settings_section(p, "sr-sources", "Media Providers", source_rows));
+    }
+    if matches(&["custom", "url", "webpage", "web page", "link", "scrape", "login", "depth", "cooldown", "pause"]) {
+        sections.push(custom_pages_section(s, p));
     }
 
     // Browser Cookie Import
@@ -995,16 +1500,19 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
             .on_submit(|s: &mut AppState, _| s.apply_override_root_autosave())
             .build(p.k)
             .key("sr-storage-root-input");
-        sections.push(settings_section(
-            p,
-            "sr-storage-root",
-            "Storage root",
-            [row().w_full().padding(10.0).center_y().child(el().grow(1.0).min_w(0.0).child(root_input))],
-        ));
+        sections.push(
+            col()
+                .key("sr-storage-root")
+                .w_full()
+                .gap(6.0)
+                .child(text("Storage root").font(p.micro()).color(p.k.c.text_muted))
+                .child(root_input),
+        );
     }
     if matches(&["cache", "max cache", "clear", "limit", "storage", "disk"]) {
         let total_files = s.cache_stats_images.file_count + s.cache_stats_gifs.file_count;
         let total_bytes = s.cache_stats_images.total_bytes + s.cache_stats_gifs.total_bytes;
+        let items_word = if total_files == 1 { "item" } else { "items" };
         let cache_options: Vec<&'static str> = config::MAX_CACHE_PRESETS.iter().map(|(_, l)| *l).collect();
         let max_cache_select = Select::new("sr-max-cache-select", &cache_options)
             .label("Max cache size")
@@ -1028,7 +1536,7 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
                     "sr-cache-summary",
                     Some(&ic::HARD_DRIVE),
                     "Cached media",
-                    Badge::new(format!("{total_files} · {}", format_bytes(total_bytes)))
+                    Badge::new(format!("{total_files} {items_word}, {}", format_bytes(total_bytes)))
                         .variant(BadgeVariant::Subtle)
                         .build(p.k),
                 ),
@@ -1053,7 +1561,7 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
         sections.push(settings_section(
             p,
             "sr-bridge",
-            "Premiere Bridge",
+            "Bridge Extensions",
             [
                 switch_row(
                     p,
@@ -1067,7 +1575,7 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
                     p,
                     "sr-br-bridge",
                     Some(&ic::PUZZLE),
-                    if s.bridge_installed { "Extension (installed)" } else { "Extension" },
+                    "Premiere Bridge Extension",
                     bridge_btn,
                 ),
             ],

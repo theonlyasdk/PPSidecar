@@ -30,32 +30,53 @@ pub const HOTKEY_PRESETS: &[(&str, &str)] = &[
     ("alt+space", "Alt+Space"),
 ];
 
-pub fn hotkey_label(chord: &str) -> &'static str {
+pub fn hotkey_label(chord: &str) -> String {
     let lower = chord.trim().to_lowercase();
-    HOTKEY_PRESETS
-        .iter()
-        .find(|(c, _)| *c == lower)
-        .map(|(_, l)| *l)
-        .unwrap_or("Ctrl+Shift+K")
-}
-
-pub fn hotkey_chord(label: &str) -> &'static str {
-    HOTKEY_PRESETS
-        .iter()
-        .find(|(_, l)| *l == label)
-        .map(|(c, _)| *c)
-        .unwrap_or("ctrl+shift+k")
-}
-
-pub fn hotkey_keys(chord: &str) -> Vec<&'static str> {
-    match chord.trim().to_lowercase().as_str() {
-        "ctrl+shift+p" => vec!["CTRL", "SHIFT", "P"],
-        "ctrl+shift+space" => vec!["CTRL", "SHIFT", "SPACE"],
-        "ctrl+alt+k" => vec!["CTRL", "ALT", "K"],
-        "ctrl+alt+p" => vec!["CTRL", "ALT", "P"],
-        "alt+space" => vec!["ALT", "SPACE"],
-        _ => vec!["CTRL", "SHIFT", "K"],
+    if let Some((_, l)) = HOTKEY_PRESETS.iter().find(|(c, _)| *c == lower) {
+        return (*l).to_string();
     }
+    if lower.is_empty() {
+        return "Ctrl+Shift+K".to_string();
+    }
+    lower
+        .split('+')
+        .filter(|s| !s.is_empty())
+        .map(|part| match part {
+            "ctrl" => "Ctrl".to_string(),
+            "shift" => "Shift".to_string(),
+            "alt" => "Alt".to_string(),
+            "space" => "Space".to_string(),
+            "tab" => "Tab".to_string(),
+            "enter" => "Enter".to_string(),
+            other => {
+                let mut ch = other.chars();
+                match ch.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + ch.as_str(),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+pub fn hotkey_chord(label: &str) -> String {
+    if let Some((c, _)) = HOTKEY_PRESETS.iter().find(|(_, l)| *l == label) {
+        return (*c).to_string();
+    }
+    label.trim().to_lowercase()
+}
+
+pub fn hotkey_keys(chord: &str) -> Vec<String> {
+    let lower = chord.trim().to_lowercase();
+    if lower.is_empty() {
+        return vec!["CTRL".into(), "SHIFT".into(), "K".into()];
+    }
+    lower
+        .split('+')
+        .filter(|s| !s.is_empty())
+        .map(|p| p.to_uppercase())
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,6 +165,69 @@ impl PinnedTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+pub enum MediaViewMode {
+    #[default]
+    Bento,
+    Cards,
+}
+
+impl MediaViewMode {
+    pub const ALL: [Self; 2] = [Self::Bento, Self::Cards];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bento => "Bento grid",
+            Self::Cards => "Cards",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "Cards" => Self::Cards,
+            _ => Self::Bento,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum FavouritesDisplay {
+    #[default]
+    IconAndText,
+    IconOnly,
+    TextOnly,
+}
+
+impl FavouritesDisplay {
+    pub const ALL: [Self; 3] = [Self::IconAndText, Self::IconOnly, Self::TextOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IconAndText => "Icon and text",
+            Self::IconOnly => "Icon only",
+            Self::TextOnly => "Text only",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "Icon only" => Self::IconOnly,
+            "Text only" => Self::TextOnly,
+            _ => Self::IconAndText,
+        }
+    }
+
+    pub fn show_icon(self) -> bool {
+        !matches!(self, Self::TextOnly)
+    }
+
+    pub fn show_text(self) -> bool {
+        !matches!(self, Self::IconOnly)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum DockMode {
     #[default]
     Off,
@@ -201,6 +285,39 @@ impl SearchMode {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomPageSource {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub match_all: bool,
+}
+
+pub const SEARCH_DEPTH_PRESETS: &[(u32, &str)] = &[
+    (1, "1 page"),
+    (2, "2 pages"),
+    (3, "3 pages"),
+];
+
+pub fn search_depth_label(depth: u32) -> &'static str {
+    SEARCH_DEPTH_PRESETS
+        .iter()
+        .find(|(d, _)| *d == depth)
+        .map(|(_, l)| *l)
+        .unwrap_or("2 pages")
+}
+
+pub fn parse_search_depth(label: &str) -> u32 {
+    SEARCH_DEPTH_PRESETS
+        .iter()
+        .find(|(_, l)| *l == label)
+        .map(|(d, _)| *d)
+        .unwrap_or(2)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
@@ -217,10 +334,17 @@ pub struct AppConfig {
     pub max_cache_mb: u64,
     pub browser_auto_import: bool,
     pub browser_adblock: bool,
+    pub show_bookmarks_bar: bool,
     pub auto_check_updates: bool,
     pub global_hotkey: String,
     pub bookmarks: Vec<BrowserBookmark>,
+    pub browser_history: Vec<String>,
     pub pinned_tabs: Vec<PinnedTab>,
+    pub favourites_display: FavouritesDisplay,
+    pub media_view_mode: MediaViewMode,
+    pub search_depth: u32,
+    pub custom_pages: Vec<CustomPageSource>,
+    pub provider_api_keys: HashMap<String, String>,
     pub enabled_providers: HashMap<String, bool>,
     pub recent_images: Vec<String>,
     pub recent_gifs: Vec<String>,
@@ -229,8 +353,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         let mut enabled_providers = HashMap::new();
-        for id in ["bing", "openverse", "wikimedia", "tenor", "giphy"] {
-            enabled_providers.insert(id.to_string(), true);
+        for def in crate::providers::PROVIDER_DEFS {
+            enabled_providers.insert(def.id.to_string(), def.default_enabled);
         }
         Self {
             override_root: String::new(),
@@ -240,16 +364,23 @@ impl Default for AppConfig {
             dock_mode: DockMode::Off,
             auto_collapse: true,
             expanded_width: crate::platform::docking::DEFAULT_EXPANDED_WIDTH,
-            ui_scale: 1.0,
+            ui_scale: 1.25,
             show_menu_button: false,
             settings_rail_width: 132.0,
             max_cache_mb: 500,
             browser_auto_import: true,
             browser_adblock: true,
+            show_bookmarks_bar: true,
             auto_check_updates: true,
             global_hotkey: "ctrl+shift+k".into(),
             bookmarks: default_bookmarks(),
+            browser_history: Vec::new(),
             pinned_tabs: PinnedTab::ALL.to_vec(),
+            favourites_display: FavouritesDisplay::default(),
+            media_view_mode: MediaViewMode::default(),
+            search_depth: 2,
+            custom_pages: Vec::new(),
+            provider_api_keys: HashMap::new(),
             enabled_providers,
             recent_images: Vec::new(),
             recent_gifs: Vec::new(),
@@ -266,13 +397,26 @@ impl AppConfig {
         if pinned {
             if !self.pinned_tabs.contains(&tab) {
                 self.pinned_tabs.push(tab);
-                // Keep canonical display order
-                self.pinned_tabs
-                    .sort_by_key(|t| PinnedTab::ALL.iter().position(|x| x == t).unwrap_or(99));
             }
         } else {
             self.pinned_tabs.retain(|t| *t != tab);
         }
+    }
+
+    pub fn move_pinned_tab(&mut self, tab: PinnedTab, to_index: usize) -> bool {
+        let Some(from_index) = self.pinned_tabs.iter().position(|t| *t == tab) else {
+            return false;
+        };
+        if self.pinned_tabs.is_empty() {
+            return false;
+        }
+        let target = to_index.min(self.pinned_tabs.len() - 1);
+        if from_index == target {
+            return false;
+        }
+        let item = self.pinned_tabs.remove(from_index);
+        self.pinned_tabs.insert(target, item);
+        true
     }
 
     pub fn toggle_tab_pinned(&mut self, tab: PinnedTab) {
@@ -281,19 +425,32 @@ impl AppConfig {
     }
 
     pub fn is_provider_enabled(&self, id: &str) -> bool {
-        self.enabled_providers.get(id).copied().unwrap_or(true)
+        if let Some(v) = self.enabled_providers.get(id) {
+            return *v;
+        }
+        crate::providers::provider_def(id)
+            .map(|d| d.default_enabled)
+            .unwrap_or(true)
     }
 
     pub fn enabled_list(&self, mode: SearchMode) -> Vec<String> {
-        let candidates: &[&str] = match mode {
-            SearchMode::Images => &["bing", "openverse", "wikimedia"],
-            SearchMode::Gifs => &["tenor", "giphy", "bing"],
-            SearchMode::Video | SearchMode::Sfx | SearchMode::Music => &[],
-        };
-        candidates
+        crate::providers::PROVIDER_DEFS
             .iter()
-            .filter(|id| self.is_provider_enabled(id))
-            .map(|s| (*s).to_string())
+            .filter(|def| match mode {
+                SearchMode::Images => def.supports_images,
+                SearchMode::Gifs => def.supports_gifs,
+                SearchMode::Video | SearchMode::Sfx | SearchMode::Music => false,
+            })
+            .filter(|def| self.is_provider_enabled(def.id))
+            .filter(|def| {
+                !def.requires_key
+                    || self
+                        .provider_api_keys
+                        .get(def.id)
+                        .map(|k| !k.trim().is_empty())
+                        .unwrap_or(false)
+            })
+            .map(|def| def.id.to_string())
             .collect()
     }
 
@@ -323,6 +480,28 @@ impl AppConfig {
         list.insert(0, q.to_string());
         if list.len() > MAX_RECENT {
             list.truncate(MAX_RECENT);
+        }
+    }
+
+    pub fn remove_recent(&mut self, mode: SearchMode, query: &str) {
+        let lower = query.trim().to_lowercase();
+        let list = match mode {
+            SearchMode::Gifs => &mut self.recent_gifs,
+            _ => &mut self.recent_images,
+        };
+        list.retain(|item| item.to_lowercase() != lower);
+    }
+
+    pub fn push_browser_history(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_lowercase();
+        self.browser_history.retain(|u| u.to_lowercase() != lower);
+        self.browser_history.insert(0, trimmed.to_string());
+        if self.browser_history.len() > 20 {
+            self.browser_history.truncate(20);
         }
     }
 }

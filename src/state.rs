@@ -2,7 +2,10 @@ use crate::browser;
 use crate::browser::cookies::{DetectedBrowser, ImportedCookie};
 use crate::browser::webview2::{BrowserEvent, WebView2Host};
 use crate::cache::{self, CacheRequest, CacheStats, ImportQueueItem};
-use crate::config::{self, AppConfig, BrowserBookmark, DockMode, PinnedTab, SearchMode};
+use crate::config::{
+    self, AppConfig, BrowserBookmark, CustomPageSource, DockMode, FavouritesDisplay, MediaViewMode,
+    PinnedTab, SearchMode,
+};
 use crate::favorites::{self, FavoritesStore};
 use crate::notes::{self, NotesStore};
 use crate::platform::bridge;
@@ -10,7 +13,8 @@ use crate::platform::docking::{DockRuntime, EDGE_OVERHANG, MIN_EXPANDED_WIDTH};
 use crate::platform::tray::TrayHandles;
 use crate::platform::updater::{self, UpdateInfo};
 use crate::platform::win32;
-use crate::providers::{self, CacheState, MediaItem, ProviderStatus};
+use crate::providers::guard::{ProviderHealth, RequestGuard};
+use crate::providers::{self, CacheState, MediaItem, ProviderStatus, custom_page};
 use rune::{AnimationControl, AppHandle, Image, ImageCache, PointerPress, TextEdit, Tx, Waker};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -50,10 +54,16 @@ pub enum Route {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteViewMode {
+    Edit,
+    Split,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortMode {
     Smart,
     Resolution,
-    Source,
 }
 
 impl SortMode {
@@ -61,7 +71,6 @@ impl SortMode {
         match self {
             Self::Smart => "Smart",
             Self::Resolution => "Resolution",
-            Self::Source => "Source",
         }
     }
 }
@@ -134,6 +143,7 @@ pub struct SharedRuntime {
     pub browser_adblock: Arc<AtomicBool>,
     pub premiere_open: Arc<AtomicBool>,
     pub dock_attached: Arc<AtomicBool>,
+    pub has_edge_overhang: Arc<AtomicBool>,
     pub watcher_active: Arc<AtomicBool>,
     pub host_label: Arc<Mutex<&'static str>>,
     pub override_root: Arc<Mutex<Option<String>>>,
@@ -161,6 +171,7 @@ impl SharedRuntime {
             browser_adblock: Arc::new(AtomicBool::new(cfg.browser_adblock)),
             premiere_open: Arc::new(AtomicBool::new(false)),
             dock_attached: Arc::new(AtomicBool::new(false)),
+            has_edge_overhang: Arc::new(AtomicBool::new(false)),
             watcher_active: Arc::new(AtomicBool::new(false)),
             host_label: Arc::new(Mutex::new("Premiere Pro")),
             override_root: Arc::new(Mutex::new(override_opt)),
@@ -182,7 +193,6 @@ pub struct AppState {
     pub sort_mode: SortMode,
     pub aspect_filter: AspectFilter,
     pub alpha_only: bool,
-    pub active_source_filter: Option<String>,
 
     pub searching: bool,
     pub loading_more: bool,
@@ -190,11 +200,21 @@ pub struct AppState {
     pub search_page: u32,
     pub search_seq: u64,
     pub last_searched_query: String,
+    pub search_empty_notice: Option<String>,
+    pub thumb_fetch_limit: usize,
     pub results: Vec<MediaItem>,
     pub statuses: Vec<ProviderStatus>,
+    pub provider_health: HashMap<String, ProviderHealth>,
     pub selected_id: Option<String>,
     pub active_search_task: Option<tokio::task::AbortHandle>,
+    pub active_followup_tasks: Vec<tokio::task::AbortHandle>,
     pub active_thumb_tasks: Vec<tokio::task::AbortHandle>,
+    pub request_guard: Arc<RequestGuard>,
+
+    pub custom_page_url_edit: TextEdit,
+    pub custom_page_label_edit: TextEdit,
+    pub custom_page_error: Option<String>,
+    pub api_key_edits: HashMap<String, TextEdit>,
 
     pub thumbs: HashMap<String, Image>,
     pub thumb_anims: HashMap<String, AnimationControl>,
@@ -203,14 +223,29 @@ pub struct AppState {
     pub image_cache: Option<ImageCache>,
 
     pub hovered_card_id: Option<String>,
+    pub cached_flash: HashMap<String, Instant>,
     pub lightbox_id: Option<String>,
     pub lightbox_image: Option<Image>,
     pub lightbox_loading: bool,
+    pub lightbox_zoom: f32,
+    pub lightbox_pan: (f32, f32),
+    pub lightbox_pan_start: Option<(f32, f32)>,
+    pub lightbox_file_size: Option<u64>,
     pub shimmer_phase: f32,
 
     pub home_search_focused: bool,
     pub media_search_focused: bool,
+    pub browser_url_focused: bool,
+    pub hovered_ac_item: Option<String>,
+    pub ac_list_hovered: bool,
     pub settings_rail_drag_start: Option<f32>,
+    pub nav_drag: Option<(PinnedTab, usize, Vec<PinnedTab>)>,
+    pub nav_hold: Option<(PinnedTab, Instant)>,
+    pub nav_lifted: Option<PinnedTab>,
+    pub home_mode_drag_origin: Option<SearchMode>,
+    pub shortcut_recording: bool,
+    pub bm_ctx_menu: Option<(Option<usize>, PointerPress)>,
+    pub show_new_pack_input: bool,
 
     pub cache_stats_images: CacheStats,
     pub cache_stats_gifs: CacheStats,
@@ -229,6 +264,7 @@ pub struct AppState {
     pub premiere_open: bool,
     pub host_label: &'static str,
     pub dock_attached: bool,
+    pub has_edge_overhang: bool,
     pub bridge_installed: bool,
     pub bridge_version: Option<String>,
     pub dismiss_ppro_warning: bool,
@@ -242,6 +278,9 @@ pub struct AppState {
     pub notes: NotesStore,
     pub note_title_edit: TextEdit,
     pub note_body_edit: TextEdit,
+    pub note_view_mode: NoteViewMode,
+    pub note_ctx_menu: Option<(String, PointerPress)>,
+    pub note_delete_confirm: Option<(String, String)>,
 
     pub palette_open: bool,
     pub palette_query: TextEdit,
@@ -311,6 +350,18 @@ impl AppState {
             .unwrap_or_default();
         let detected_browsers = browser::cookies::detect_browsers();
         let selected_browser_id = detected_browsers.first().map(|b| b.id.clone());
+        let data_root = cache::app_data_root(config.override_root_opt());
+        let request_guard = Arc::new(RequestGuard::new(data_root));
+        let provider_health = request_guard.health_snapshot();
+        let mut api_key_edits = HashMap::new();
+        for def in providers::PROVIDER_DEFS.iter().filter(|d| d.requires_key) {
+            let val = config
+                .provider_api_keys
+                .get(def.id)
+                .cloned()
+                .unwrap_or_default();
+            api_key_edits.insert(def.id.to_string(), TextEdit::new(val));
+        }
         Self {
             config,
             route: Route::Home,
@@ -323,31 +374,54 @@ impl AppState {
             sort_mode: SortMode::Smart,
             aspect_filter: AspectFilter::Any,
             alpha_only: false,
-            active_source_filter: None,
             searching: false,
             loading_more: false,
             has_more: false,
             search_page: 0,
             search_seq: 0,
             last_searched_query: String::new(),
+            search_empty_notice: None,
+            thumb_fetch_limit: 200,
             results: Vec::new(),
             statuses: Vec::new(),
+            provider_health,
             selected_id: None,
             active_search_task: None,
+            active_followup_tasks: Vec::new(),
             active_thumb_tasks: Vec::new(),
+            request_guard,
+            custom_page_url_edit: TextEdit::new(""),
+            custom_page_label_edit: TextEdit::new(""),
+            custom_page_error: None,
+            api_key_edits,
             thumbs: HashMap::new(),
             thumb_anims: HashMap::new(),
             thumb_loading: HashSet::new(),
             thumb_failed: HashSet::new(),
             image_cache: None,
             hovered_card_id: None,
+            cached_flash: HashMap::new(),
             lightbox_id: None,
             lightbox_image: None,
             lightbox_loading: false,
+            lightbox_zoom: 1.0,
+            lightbox_pan: (0.0, 0.0),
+            lightbox_pan_start: None,
+            lightbox_file_size: None,
             shimmer_phase: 0.0,
             home_search_focused: false,
             media_search_focused: false,
+            browser_url_focused: false,
+            hovered_ac_item: None,
+            ac_list_hovered: false,
             settings_rail_drag_start: None,
+            nav_drag: None,
+            nav_hold: None,
+            nav_lifted: None,
+            home_mode_drag_origin: None,
+            shortcut_recording: false,
+            bm_ctx_menu: None,
+            show_new_pack_input: false,
             cache_stats_images: CacheStats::default(),
             cache_stats_gifs: CacheStats::default(),
             browser_current_url: browser_initial.into(),
@@ -362,6 +436,7 @@ impl AppState {
             premiere_open,
             host_label,
             dock_attached: false,
+            has_edge_overhang: false,
             bridge_installed,
             bridge_version,
             dismiss_ppro_warning: false,
@@ -373,6 +448,9 @@ impl AppState {
             notes,
             note_title_edit: TextEdit::new(init_nt),
             note_body_edit: TextEdit::new(init_nb),
+            note_view_mode: NoteViewMode::Edit,
+            note_ctx_menu: None,
+            note_delete_confirm: None,
             palette_open: false,
             palette_query: TextEdit::new(""),
             palette_selected: 0,
@@ -406,6 +484,8 @@ impl AppState {
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
         let mut st = Self::new(cfg, shared, http, rt);
         st.persist_config = false;
+        st.request_guard = Arc::new(RequestGuard::in_memory());
+        st.provider_health.clear();
         st.premiere_installed = true;
         st.bridge_installed = true;
         st.premiere_open = false;
@@ -415,9 +495,6 @@ impl AppState {
 
     pub fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.toast = Some((msg.into(), is_error, Instant::now()));
-        if self.route == Route::Browser {
-            self.webview.set_bounds_and_visible(self.browser_rect_px.get(), false);
-        }
     }
 
     pub fn save_config(&self) {
@@ -431,6 +508,9 @@ impl AppState {
         self.pin_ctx_menu = None;
         self.route = route;
         match route {
+            Route::Settings(SettingsTab::Sources) => {
+                self.provider_health = self.request_guard.health_snapshot();
+            }
             Route::Settings(SettingsTab::Storage) => {
                 self.bridge_installed = bridge::is_bridge_installed();
                 self.bridge_version = bridge::installed_bridge_version();
@@ -460,8 +540,8 @@ impl AppState {
         }
         self.cancel_active_media_tasks();
         self.search_mode = mode;
-        self.active_source_filter = None;
         self.selected_id = None;
+        self.search_empty_notice = None;
         if self.route == Route::Media && !self.media_query.text.trim().is_empty() {
             self.results.clear();
             self.statuses.clear();
@@ -479,6 +559,9 @@ impl AppState {
         if let Some(h) = self.active_search_task.take() {
             h.abort();
         }
+        for h in self.active_followup_tasks.drain(..) {
+            h.abort();
+        }
         for h in self.active_thumb_tasks.drain(..) {
             h.abort();
         }
@@ -486,11 +569,13 @@ impl AppState {
     }
 
     pub fn webview_should_be_visible(&self) -> bool {
+        // Do not blank the entire embedded browser on transient toasts.
         self.route == Route::Browser
             && !self.collapsed_ui
             && self.open_overlay.is_none()
             && self.pin_ctx_menu.is_none()
-            && self.toast.is_none()
+            && self.bm_ctx_menu.is_none()
+            && !self.browser_url_focused
             && self.lightbox_id.is_none()
             && !self.palette_open
     }
@@ -522,11 +607,72 @@ impl AppState {
         let normalized = browser::normalize_url(&self.browser_url.text);
         self.browser_url = TextEdit::new(normalized.clone());
         self.browser_current_url = normalized.clone();
+        self.browser_url_focused = false;
         self.browser_error = None;
+        self.config.push_browser_history(&normalized);
+        self.save_config();
         if let Some(hwnd) = win32::find_self_window() {
             self.webview.ensure_init(hwnd, &normalized);
         }
         self.webview.navigate(&normalized);
+        self.sync_webview(self.route == Route::Browser);
+    }
+
+    pub fn remove_recent_query(&mut self, query: &str) {
+        let mode = self.search_mode;
+        self.config.remove_recent(mode, query);
+        self.save_config();
+    }
+
+    pub fn toggle_bookmarks_bar(&mut self) {
+        self.config.show_bookmarks_bar = !self.config.show_bookmarks_bar;
+        self.save_config();
+        self.sync_webview(self.route == Route::Browser);
+    }
+
+    pub fn browser_url_suggestions(&self, query: &str) -> Vec<(String, String, bool)> {
+        let q = query.trim().to_lowercase();
+        let mut out: Vec<(String, String, bool)> = Vec::new();
+        for bm in &self.config.bookmarks {
+            if q.is_empty()
+                || bm.title.to_lowercase().contains(&q)
+                || bm.url.to_lowercase().contains(&q)
+            {
+                out.push((bm.title.clone(), bm.url.clone(), true));
+            }
+        }
+        for url in &self.config.browser_history {
+            if out.iter().any(|(_, u, _)| u.eq_ignore_ascii_case(url)) {
+                continue;
+            }
+            if q.is_empty() || url.to_lowercase().contains(&q) {
+                out.push((url.clone(), url.clone(), false));
+            }
+        }
+        out.truncate(7);
+        out
+    }
+
+    pub fn copy_to_clipboard(&mut self, text: &str, msg: &str) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("clip");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_ok() {
+                    drop(stdin);
+                    let _ = child.wait();
+                    self.show_toast(msg, false);
+                    return;
+                }
+            }
+        }
+        self.show_toast("Could not copy to clipboard", true);
     }
 
     pub fn submit_home_search(&mut self, tx: &mut Tx) {
@@ -545,20 +691,19 @@ impl AppState {
         if q.is_empty() {
             return;
         }
-        // Actually abort any in-flight search & thumbnail HTTP requests from the prior query.
         self.cancel_active_media_tasks();
         self.search_seq = self.search_seq.wrapping_add(1);
         let seq = self.search_seq;
         let mode = self.search_mode;
-        let enabled = self.config.enabled_list(mode);
         let override_root = self.config.override_root_opt().map(String::from);
 
         self.searching = true;
         self.loading_more = false;
         self.has_more = false;
         self.search_page = 0;
+        self.thumb_fetch_limit = 200;
         self.last_searched_query = q.clone();
-        self.active_source_filter = None;
+        self.search_empty_notice = None;
         self.selected_id = None;
         self.thumbs.clear();
         self.thumb_anims.clear();
@@ -568,15 +713,89 @@ impl AppState {
         self.lightbox_image = None;
         self.home_search_focused = false;
         self.media_search_focused = false;
-        self.config.push_recent(mode, &q);
-        self.save_config();
 
         let Some(handle) = self.app_handle.clone() else {
             return;
         };
         let http = self.http.clone();
+        let guard = self.request_guard.clone();
+
+        // Direct public URL paste -> one-shot extraction (no keyword filtering, no login walls).
+        if custom_page::is_direct_url(&q) {
+            let jh = self.tokio_rt.spawn(async move {
+                let res = custom_page::extract_from_page(
+                    &http,
+                    &guard,
+                    "custom_direct",
+                    "Web Page",
+                    &q,
+                    None,
+                    true,
+                )
+                .await;
+                let (mut items, notice) = match res {
+                    Ok(list) => {
+                        let msg = if list.is_empty() {
+                            Some("No usable images found on this public page.".into())
+                        } else {
+                            None
+                        };
+                        (list, msg)
+                    }
+                    Err(e) => (vec![], Some(e)),
+                };
+                if !items.is_empty() {
+                    let urls: Vec<String> = items.iter().map(|it| it.full_url.clone()).collect();
+                    let cached_map =
+                        cache::lookup_many(mode.sub_module(), &urls, override_root.as_deref()).await;
+                    for item in &mut items {
+                        if let Some(path) = cached_map.get(&item.full_url) {
+                            item.cache_state = CacheState::Cached;
+                            item.cached_path = Some(path.clone());
+                        }
+                    }
+                }
+                handle.update_if(move |s, tx| {
+                    if s.search_seq != seq {
+                        return false;
+                    }
+                    s.searching = false;
+                    s.active_search_task = None;
+                    s.has_more = false;
+                    s.results = items;
+                    s.statuses.clear();
+                    s.search_empty_notice = notice;
+                    s.prefetch_visible_thumbs_and_cache();
+                    tx.instant();
+                    true
+                });
+            });
+            self.active_search_task = Some(jh.abort_handle());
+            return;
+        }
+
+        let enabled = self.config.enabled_list(mode);
+        let api_keys = self.config.provider_api_keys.clone();
+        let custom_pages = self.config.custom_pages.clone();
+        let search_depth = self.config.search_depth.clamp(1, 3);
+        self.config.push_recent(mode, &q);
+        self.save_config();
+
+        let alpha_only = self.alpha_only;
+        let rt_handle = self.tokio_rt.handle().clone();
         let jh = self.tokio_rt.spawn(async move {
-            let mut resp = providers::search_all(&http, &q, mode, &enabled, 0).await;
+            let mut resp = providers::search_page(
+                &http,
+                &guard,
+                &q,
+                mode,
+                &enabled,
+                &api_keys,
+                &custom_pages,
+                0,
+                alpha_only,
+            )
+            .await;
             let urls: Vec<String> = resp.results.iter().map(|it| it.full_url.clone()).collect();
             let cached_map =
                 cache::lookup_many(mode.sub_module(), &urls, override_root.as_deref()).await;
@@ -586,16 +805,90 @@ impl AppState {
                     item.cached_path = Some(path.clone());
                 }
             }
+            let health_snap = guard.health_snapshot();
+            let more_ids = resp.providers_with_more.clone();
+            let can_load_more = !more_ids.is_empty();
+            let handle_for_followups = handle.clone();
             handle.update_if(move |s, tx| {
                 if s.search_seq != seq {
                     return false;
                 }
                 s.searching = false;
                 s.active_search_task = None;
-                s.has_more = !resp.results.is_empty();
+                s.has_more = can_load_more;
                 s.results = resp.results;
                 s.statuses = resp.statuses;
+                s.provider_health = health_snap;
                 s.prefetch_visible_thumbs_and_cache();
+
+                // Progressive, non-bursty deeper pages (pages 1..search_depth)
+                if search_depth > 1 && !more_ids.is_empty() {
+                    let next_limit = search_depth.saturating_sub(1);
+                    let mut eligible = more_ids;
+                    for page_idx in 1..=next_limit {
+                        let ids_for_page = eligible.clone();
+                        let http_f = s.http.clone();
+                        let guard_f = s.request_guard.clone();
+                        let q_f = q.clone();
+                        let keys_f = api_keys.clone();
+                        let root_f = override_root.clone();
+                        let h_f = handle_for_followups.clone();
+                        let delay_ms = 650u64.saturating_mul(page_idx as u64);
+                        let fj = rt_handle.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            let mut fresp = providers::search_page(
+                                &http_f,
+                                &guard_f,
+                                &q_f,
+                                mode,
+                                &ids_for_page,
+                                &keys_f,
+                                &[],
+                                page_idx,
+                                alpha_only,
+                            )
+                            .await;
+                            if fresp.results.is_empty() {
+                                return;
+                            }
+                            let furls: Vec<String> =
+                                fresp.results.iter().map(|it| it.full_url.clone()).collect();
+                            let cmap =
+                                cache::lookup_many(mode.sub_module(), &furls, root_f.as_deref())
+                                    .await;
+                            for item in &mut fresp.results {
+                                if let Some(path) = cmap.get(&item.full_url) {
+                                    item.cache_state = CacheState::Cached;
+                                    item.cached_path = Some(path.clone());
+                                }
+                            }
+                            let fhealth = guard_f.health_snapshot();
+                            let still_more = !fresp.providers_with_more.is_empty();
+                            h_f.update_if(move |st, _| {
+                                if st.search_seq != seq {
+                                    return false;
+                                }
+                                st.search_page = st.search_page.max(page_idx);
+                                st.provider_health = fhealth;
+                                st.merge_new_results(fresp.results);
+                                st.has_more = still_more || st.has_more;
+                                st.prefetch_visible_thumbs_and_cache();
+                                true
+                            });
+                        });
+                        s.active_followup_tasks.push(fj.abort_handle());
+                        // Narrow eligible list to providers allowed past `page_idx`.
+                        eligible.retain(|pid| {
+                            providers::provider_def(pid)
+                                .map(|d| page_idx + 1 < d.max_auto_pages)
+                                .unwrap_or(false)
+                        });
+                        if eligible.is_empty() {
+                            break;
+                        }
+                    }
+                }
+
                 tx.instant();
                 true
             });
@@ -603,26 +896,58 @@ impl AppState {
         self.active_search_task = Some(jh.abort_handle());
     }
 
+    pub fn merge_new_results(&mut self, incoming: Vec<MediaItem>) -> usize {
+        let mut existing: HashSet<String> = self
+            .results
+            .iter()
+            .map(|it| providers::canonical_dedupe_key(&it.full_url))
+            .collect();
+        let mut added = 0usize;
+        for it in incoming {
+            let key = providers::canonical_dedupe_key(&it.full_url);
+            if existing.insert(key) {
+                self.results.push(it);
+                added += 1;
+            }
+        }
+        added
+    }
+
     pub fn load_more_results(&mut self) {
         if self.searching || self.loading_more || !self.has_more {
             return;
         }
         let q = self.last_searched_query.trim().to_string();
-        if q.is_empty() {
+        if q.is_empty() || custom_page::is_direct_url(&q) {
             return;
         }
         let next_page = self.search_page.saturating_add(1);
         let seq = self.search_seq;
         let mode = self.search_mode;
         let enabled = self.config.enabled_list(mode);
+        let api_keys = self.config.provider_api_keys.clone();
         let override_root = self.config.override_root_opt().map(String::from);
         let Some(handle) = self.app_handle.clone() else {
             return;
         };
         self.loading_more = true;
+        self.thumb_fetch_limit = self.thumb_fetch_limit.saturating_add(120).min(480);
         let http = self.http.clone();
+        let guard = self.request_guard.clone();
+        let alpha_only = self.alpha_only;
         let jh = self.tokio_rt.spawn(async move {
-            let mut resp = providers::search_all(&http, &q, mode, &enabled, next_page).await;
+            let mut resp = providers::search_page(
+                &http,
+                &guard,
+                &q,
+                mode,
+                &enabled,
+                &api_keys,
+                &[],
+                next_page,
+                alpha_only,
+            )
+            .await;
             let urls: Vec<String> = resp.results.iter().map(|it| it.full_url.clone()).collect();
             let cached_map =
                 cache::lookup_many(mode.sub_module(), &urls, override_root.as_deref()).await;
@@ -632,6 +957,7 @@ impl AppState {
                     item.cached_path = Some(path.clone());
                 }
             }
+            let health_snap = guard.health_snapshot();
             handle.update_if(move |s, _| {
                 if s.search_seq != seq {
                     return false;
@@ -639,19 +965,9 @@ impl AppState {
                 s.loading_more = false;
                 s.active_search_task = None;
                 s.search_page = next_page;
-                let existing: HashSet<String> = s
-                    .results
-                    .iter()
-                    .map(|it| it.id.clone())
-                    .collect();
-                let mut added = 0usize;
-                for it in resp.results {
-                    if !existing.contains(&it.id) {
-                        s.results.push(it);
-                        added += 1;
-                    }
-                }
-                s.has_more = added > 0;
+                s.provider_health = health_snap;
+                let added = s.merge_new_results(resp.results);
+                s.has_more = added > 0 && !resp.providers_with_more.is_empty();
                 if added > 0 {
                     s.prefetch_visible_thumbs_and_cache();
                 }
@@ -671,7 +987,7 @@ impl AppState {
             }
         }
         let seq = self.search_seq;
-        let max_fetch = self.results.len().min(120);
+        let max_fetch = self.results.len().min(self.thumb_fetch_limit);
         let to_load: Vec<(String, String, bool)> = self
             .results
             .iter()
@@ -687,11 +1003,14 @@ impl AppState {
             })
             .collect();
 
+        let thumb_sem = self.request_guard.thumb_semaphore();
         for (id, thumb_url, is_gif) in to_load {
             self.thumb_loading.insert(id.clone());
             let http = self.http.clone();
             let h = handle.clone();
+            let sem = thumb_sem.clone();
             let jh = self.tokio_rt.spawn(async move {
+                let _permit = sem.acquire_owned().await;
                 let res = cache::fetch_image_bytes(&http, &thumb_url, 8 * 1024 * 1024).await;
                 h.update_if(move |s, _| {
                     if s.search_seq != seq {
@@ -765,8 +1084,21 @@ impl AppState {
         self.lightbox_id = Some(item_id.to_string());
         self.lightbox_image = self.thumbs.get(item_id).cloned();
         self.lightbox_loading = true;
-        // Hero spring launch from the clicked card thumbnail to the enlarged lightbox image.
-        tx.launch(format!("thumb-{item_id}"), "lightbox-img");
+        self.lightbox_zoom = 1.0;
+        self.lightbox_pan = (0.0, 0.0);
+        self.lightbox_pan_start = None;
+        self.lightbox_file_size = item
+            .cached_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len());
+        // Hero spring launch from the exact source element key (Bento or Cards).
+        let source_key = if self.config.media_view_mode == MediaViewMode::Bento {
+            format!("bento-{item_id}")
+        } else {
+            format!("thumb-{item_id}")
+        };
+        tx.launch(source_key, "lightbox-img");
         tx.animated();
 
         // Also ensure full-res image/GIF is loaded for crisp lightbox viewing.
@@ -800,6 +1132,7 @@ impl AppState {
                 s.lightbox_loading = false;
                 if let Ok(bytes) = fetched {
                     if cache::sniff_real_image(&bytes).is_some() {
+                        s.lightbox_file_size = Some(bytes.len() as u64);
                         if let Some(ic) = &s.image_cache {
                             let arc_bytes: Arc<[u8]> = bytes.into();
                             s.lightbox_image = Some(ic.load(arc_bytes));
@@ -816,6 +1149,10 @@ impl AppState {
         self.lightbox_id = None;
         self.lightbox_image = None;
         self.lightbox_loading = false;
+        self.lightbox_zoom = 1.0;
+        self.lightbox_pan = (0.0, 0.0);
+        self.lightbox_pan_start = None;
+        self.lightbox_file_size = None;
         tx.animated();
     }
 
@@ -885,6 +1222,7 @@ impl AppState {
                         it.cache_state = CacheState::Cached;
                         it.cached_path = Some(ok.local_path);
                         it.cache_error = None;
+                        s.cached_flash.insert(id_owned.clone(), Instant::now());
                         s.show_toast(format!("Cached {}", ok.file_name), false);
                     }
                     Err(e) => {
@@ -907,11 +1245,6 @@ impl AppState {
                 if self.thumb_failed.contains(&it.id) {
                     return false;
                 }
-                if let Some(src) = &self.active_source_filter {
-                    if &it.source != src {
-                        return false;
-                    }
-                }
                 if self.alpha_only && !it.has_alpha_hint {
                     return false;
                 }
@@ -920,9 +1253,8 @@ impl AppState {
             .collect();
 
         match self.sort_mode {
-            SortMode::Smart => {
-                items.sort_by_key(|a| std::cmp::Reverse(a.quality_score));
-            }
+            // Preserve the interleaved cross-source ordering produced by `providers::search_page`.
+            SortMode::Smart => {}
             SortMode::Resolution => {
                 items.sort_by(|a, b| {
                     let pa = (a.width as u64) * (a.height as u64);
@@ -930,15 +1262,105 @@ impl AppState {
                     pb.cmp(&pa)
                 });
             }
-            SortMode::Source => {
-                items.sort_by(|a, b| {
-                    a.source_label
-                        .cmp(&b.source_label)
-                        .then_with(|| b.quality_score.cmp(&a.quality_score))
-                });
-            }
         }
         items
+    }
+
+    pub fn set_search_depth(&mut self, depth: u32) {
+        self.config.search_depth = depth.clamp(1, 3);
+        self.save_config();
+    }
+
+    pub fn reset_provider_cooldown(&mut self, id: &str) {
+        self.request_guard.reset_cooldown(id);
+        self.provider_health = self.request_guard.health_snapshot();
+    }
+
+    pub fn reset_all_cooldowns(&mut self) {
+        self.request_guard.reset_all_cooldowns();
+        self.provider_health = self.request_guard.health_snapshot();
+        self.show_toast("Cleared source cooldowns", false);
+    }
+
+    pub fn clear_search_cache(&mut self) {
+        self.request_guard.clear_search_cache();
+        self.show_toast("Cleared search cache", false);
+    }
+
+    pub fn apply_provider_api_key(&mut self, id: &str) {
+        if let Some(edit) = self.api_key_edits.get(id) {
+            let trimmed = edit.text.trim().to_string();
+            if trimmed.is_empty() {
+                self.config.provider_api_keys.remove(id);
+            } else {
+                self.config
+                    .provider_api_keys
+                    .insert(id.to_string(), trimmed);
+            }
+            self.save_config();
+        }
+    }
+
+    pub fn add_custom_page(&mut self) {
+        let raw_url = self.custom_page_url_edit.text.trim().to_string();
+        let parsed = match custom_page::validate_public_url(&raw_url) {
+            Ok(u) => u,
+            Err(e) => {
+                self.custom_page_error = Some(e);
+                return;
+            }
+        };
+        let normalized = parsed.to_string();
+        if self
+            .config
+            .custom_pages
+            .iter()
+            .any(|p| p.url.eq_ignore_ascii_case(&normalized))
+        {
+            self.custom_page_error = Some("That web page is already added".into());
+            return;
+        }
+        let raw_label = self.custom_page_label_edit.text.trim();
+        let label = if raw_label.is_empty() {
+            custom_page::default_label_for_url(&parsed)
+        } else {
+            raw_label.to_string()
+        };
+        let id = providers::fnv1a_hex(&normalized);
+        self.config.custom_pages.push(CustomPageSource {
+            id,
+            label,
+            url: normalized,
+            enabled: true,
+            match_all: false,
+        });
+        self.custom_page_url_edit = TextEdit::new("");
+        self.custom_page_label_edit = TextEdit::new("");
+        self.custom_page_error = None;
+        self.save_config();
+        self.show_toast("Added public web page", false);
+    }
+
+    pub fn remove_custom_page(&mut self, id: &str) {
+        let cid = format!("custom_{id}");
+        self.config.custom_pages.retain(|p| p.id != id);
+        self.request_guard.reset_cooldown(&cid);
+        self.provider_health = self.request_guard.health_snapshot();
+        self.save_config();
+    }
+
+    pub fn toggle_custom_page(&mut self, id: &str) {
+        if let Some(p) = self.config.custom_pages.iter_mut().find(|p| p.id == id) {
+            p.enabled = !p.enabled;
+            self.save_config();
+        }
+    }
+
+    pub fn toggle_custom_page_match_all(&mut self, id: &str) {
+        if let Some(p) = self.config.custom_pages.iter_mut().find(|p| p.id == id) {
+            p.match_all = !p.match_all;
+            self.save_config();
+        }
     }
 
     pub fn refresh_cache_stats(&mut self) {
@@ -993,6 +1415,10 @@ impl AppState {
             g.leave_since = None;
         }
         if mode == DockMode::Off {
+            self.dock_attached = false;
+            self.has_edge_overhang = false;
+            self.shared.dock_attached.store(false, Ordering::Relaxed);
+            self.shared.has_edge_overhang.store(false, Ordering::Relaxed);
             self.set_collapsed(false);
         }
         if let Some(tray) = &self.tray {
@@ -1172,6 +1598,22 @@ impl AppState {
         self.save_config();
     }
 
+    pub fn set_favourites_display(&mut self, display: FavouritesDisplay) {
+        if self.config.favourites_display == display {
+            return;
+        }
+        self.config.favourites_display = display;
+        self.save_config();
+    }
+
+    pub fn set_media_view_mode(&mut self, mode: MediaViewMode) {
+        if self.config.media_view_mode == mode {
+            return;
+        }
+        self.config.media_view_mode = mode;
+        self.save_config();
+    }
+
     pub fn install_premiere_bridge(&mut self) {
         match bridge::install_bridge() {
             Ok(_) => {
@@ -1254,8 +1696,23 @@ impl AppState {
         }
     }
 
-    pub fn delete_active_note(&mut self) {
-        self.notes.delete_active();
+    pub fn request_delete_note(&mut self, id: &str) {
+        self.note_ctx_menu = None;
+        if let Some(n) = self.notes.notes.iter().find(|n| n.id == id) {
+            let label = if n.title.trim().is_empty() {
+                "Untitled".to_string()
+            } else {
+                n.title.trim().to_string()
+            };
+            self.note_delete_confirm = Some((id.to_string(), label));
+        }
+    }
+
+    pub fn confirm_delete_note(&mut self) {
+        let Some((id, _)) = self.note_delete_confirm.take() else {
+            return;
+        };
+        self.notes.delete_by_id(&id);
         if let Some(n) = self.notes.active() {
             self.note_title_edit = TextEdit::new(n.title.clone());
             self.note_body_edit = TextEdit::new(n.body.clone());
@@ -1264,6 +1721,26 @@ impl AppState {
             notes::save(&self.notes, self.config.override_root_opt());
         }
         self.show_toast("Deleted note", false);
+    }
+
+    pub fn duplicate_note(&mut self, id: &str) {
+        self.autosave_active_note();
+        self.note_ctx_menu = None;
+        if self.notes.duplicate_note(id).is_some() {
+            if let Some(n) = self.notes.active() {
+                self.note_title_edit = TextEdit::new(n.title.clone());
+                self.note_body_edit = TextEdit::new(n.body.clone());
+            }
+            if self.persist_config {
+                notes::save(&self.notes, self.config.override_root_opt());
+            }
+            self.show_toast("Duplicated note", false);
+        }
+    }
+
+    pub fn delete_active_note(&mut self) {
+        let active = self.notes.active_id.clone();
+        self.request_delete_note(&active);
     }
 
     pub fn autosave_active_note(&mut self) {
@@ -1278,6 +1755,23 @@ impl AppState {
         match win32::copy_text_to_clipboard(&self.note_body_edit.text) {
             Ok(()) => self.show_toast("Copied note to clipboard", false),
             Err(e) => self.show_toast(e, true),
+        }
+    }
+
+    pub fn set_note_view_mode(&mut self, mode: NoteViewMode) {
+        self.note_view_mode = mode;
+    }
+
+    pub fn toggle_note_task(&mut self, marker_offset: usize, checked: bool) {
+        let mut src = self.note_body_edit.text.clone();
+        if marker_offset + 2 < src.len() {
+            let bytes = src.as_bytes();
+            if bytes[marker_offset] == b'[' && bytes[marker_offset + 2] == b']' {
+                let replacement = if checked { "x" } else { " " };
+                src.replace_range(marker_offset + 1..marker_offset + 2, replacement);
+                self.note_body_edit = TextEdit::new(src);
+                self.autosave_active_note();
+            }
         }
     }
 
@@ -1624,6 +2118,11 @@ impl AppState {
                 self.dock_attached = dock_att;
                 changed = true;
             }
+            let overhang = self.shared.has_edge_overhang.load(Ordering::Relaxed);
+            if overhang != self.has_edge_overhang {
+                self.has_edge_overhang = overhang;
+                changed = true;
+            }
             if let Ok(g) = self.shared.host_label.lock() {
                 if *g != self.host_label {
                     self.host_label = *g;
@@ -1644,6 +2143,17 @@ impl AppState {
             self.sync_webview(self.route == Route::Browser);
             changed = true;
         }
+
+        // Keep panel marked busy while interacting with Browser or any open overlay/menu/palette
+        // so auto-collapse never steals the window out from under the user.
+        let busy_ui = self.route == Route::Browser
+            || self.open_overlay.is_some()
+            || self.palette_open
+            || self.pin_ctx_menu.is_some()
+            || self.note_ctx_menu.is_some()
+            || self.note_delete_confirm.is_some()
+            || self.lightbox_id.is_some();
+        self.shared.panel_busy.store(busy_ui, Ordering::Relaxed);
 
         // Keep WebView2 bounds and overlay-aware visibility synchronized.
         if self.route == Route::Browser {
@@ -1671,7 +2181,7 @@ impl AppState {
                         self.browser_downloads.truncate(20);
                     }
                     self.sync_webview(self.route == Route::Browser);
-                    self.show_toast(msg, false);
+                    self.toast = Some((msg, false, Instant::now()));
                 }
                 BrowserEvent::DragStarted => {
                     self.shared.dragging.store(true, Ordering::Relaxed);
@@ -1723,9 +2233,27 @@ impl AppState {
             changed = true;
         }
 
+        if !self.cached_flash.is_empty() {
+            self.cached_flash
+                .retain(|_, at| at.elapsed() < Duration::from_secs(2));
+            if !self.cached_flash.is_empty() || changed {
+                changed = true;
+            }
+        }
+
         if let Some((_, _, at)) = self.toast {
-            if at.elapsed() >= Duration::from_secs(3) {
+            let elapsed = at.elapsed();
+            if elapsed >= Duration::from_secs(3) {
                 self.toast = None;
+                changed = true;
+            } else if elapsed < Duration::from_millis(850) {
+                changed = true;
+            }
+        }
+
+        if let Some((tab, since)) = self.nav_hold {
+            if self.nav_lifted != Some(tab) && since.elapsed() >= Duration::from_millis(1000) {
+                self.nav_lifted = Some(tab);
                 changed = true;
             }
         }
