@@ -15,28 +15,48 @@ use std::path::PathBuf;
 pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El {
     let k = p.k;
 
-    let mode_idx = match s.search_mode {
-        SearchMode::Images => 0,
-        SearchMode::Gifs => 1,
+    let seg_active = if s.show_saved {
+        Some(2)
+    } else {
+        match s.search_mode {
+            SearchMode::Images => Some(0),
+            SearchMode::Gifs => Some(1),
+            SearchMode::Video | SearchMode::Sfx | SearchMode::Music => None,
+        }
     };
-    let mode_seg = SegmentedControl::new(&["Images", "GIFs"], Some(mode_idx))
+    let mode_seg = SegmentedControl::new(&["Images", "GIFs", "Saved"], seg_active)
         .key("media-mode-seg")
         .label("Media type")
         .icon(0, &ic::IMAGE)
         .icon(1, &ic::FILM)
+        .icon(2, &ic::STAR)
         .help(0, "Search images (Bing, Openverse, Wikimedia)")
         .help(1, "Search GIFs (Tenor, Giphy, Bing)")
+        .help(2, "Saved favorites and custom packs")
         .fit()
         .flat()
         .on_pick(|s: &mut AppState, i, _| {
-            let next = if i == 1 {
-                SearchMode::Gifs
+            if i == 2 {
+                s.show_saved = true;
             } else {
-                SearchMode::Images
-            };
-            s.set_search_mode(next);
+                s.show_saved = false;
+                let next = if i == 1 {
+                    SearchMode::Gifs
+                } else {
+                    SearchMode::Images
+                };
+                s.set_search_mode(next);
+            }
         })
         .build(k);
+
+    let stub_tabs = row()
+        .key("media-stub-tabs")
+        .gap(4.0)
+        .center_y()
+        .child(stub_chip(s, p, "tab-video", &ic::VIDEO, "Video", SearchMode::Video))
+        .child(stub_chip(s, p, "tab-sfx", &ic::VOLUME_2, "SFX", SearchMode::Sfx))
+        .child(stub_chip(s, p, "tab-music", &ic::MUSIC, "Music", SearchMode::Music));
 
     let search_input = TextInput::new(&s.media_query)
         .width(None)
@@ -44,6 +64,9 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
         .leading_icon_size(14.0)
         .placeholder(match s.search_mode {
             SearchMode::Gifs => "Search GIFs…",
+            SearchMode::Video => "Stock video (coming soon)…",
+            SearchMode::Sfx => "Sound effects (coming soon)…",
+            SearchMode::Music => "Music tracks (coming soon)…",
             SearchMode::Images => "Search images…",
         })
         .on_edit(|s: &mut AppState| &mut s.media_query)
@@ -271,8 +294,93 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
         }
     }
 
-    let items = s.filtered_results();
+    let saved_items: Vec<MediaItem> = if s.show_saved {
+        s.favorites.all_items(s.active_pack_filter.as_deref())
+    } else {
+        Vec::new()
+    };
+    let items: Vec<&MediaItem> = if s.show_saved {
+        saved_items.iter().collect()
+    } else {
+        s.filtered_results()
+    };
     let cols: usize = if avail_w >= 720.0 { 3 } else { 2 };
+
+    let saved_pack_bar = s.show_saved.then(|| {
+        let mut pack_row = row()
+            .key("saved-pack-bar")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .scroll(ScrollSpec::default());
+        let all_active = s.active_pack_filter.is_none();
+        pack_row = pack_row.child(
+            Button::new(format!("All ({})", s.favorites.total_count()))
+                .variant(if all_active { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+                .control_size(ControlSize::Small)
+                .pressed(all_active)
+                .on_press(|s: &mut AppState| s.active_pack_filter = None)
+                .build(k)
+                .key("pack-all"),
+        );
+        for pack in &s.favorites.packs {
+            let pid = pack.id.clone();
+            let pid_del = pack.id.clone();
+            let active = s.active_pack_filter.as_deref() == Some(pid.as_str());
+            pack_row = pack_row.child(
+                Button::new(format!("{} ({})", pack.name, pack.items.len()))
+                    .variant(if active { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+                    .control_size(ControlSize::Small)
+                    .pressed(active)
+                    .help(if pid == "saved" { "Show Saved pack" } else { "Click to filter · Delete via ×" })
+                    .on_press(move |s: &mut AppState| {
+                        s.active_pack_filter = Some(pid.clone());
+                    })
+                    .build(k)
+                    .key(format!("pack-{}", pack.id)),
+            );
+            if active && pid_del != "saved" {
+                pack_row = pack_row.child(
+                    IconButton::new(&ic::TRASH_2)
+                        .label("Delete pack")
+                        .help("Delete selected pack")
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.delete_favorite_pack(&pid_del))
+                        .build(k)
+                        .key("pack-delete-btn"),
+                );
+            }
+        }
+        let new_pack_input = TextInput::new(&s.new_pack_name)
+            .width(Some(130.0))
+            .placeholder("New pack…")
+            .on_edit(|s: &mut AppState| &mut s.new_pack_name)
+            .on_submit(|s: &mut AppState, _| s.create_favorite_pack())
+            .build(k)
+            .key("new-pack-input");
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(pack_row)
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(new_pack_input)
+                    .child(
+                        IconButton::new(&ic::PLUS)
+                            .label("Create pack")
+                            .help("Create a new favorites pack")
+                            .variant(IconButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| s.create_favorite_pack())
+                            .build(k)
+                            .key("new-pack-btn"),
+                    ),
+            )
+    });
 
     let mut grid_col = col()
         .key("media-grid-scroll")
@@ -283,7 +391,33 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
         .scroll(ScrollSpec::default())
         .gap(10.0);
 
-    if s.searching {
+    if !s.show_saved && s.search_mode.is_stub() {
+        let (st_ic, title, desc) = match s.search_mode {
+            SearchMode::Video => (&ic::VIDEO, "Stock Video — Coming soon", "Free B-roll search from Pexels & Pixabay is planned for a future update."),
+            SearchMode::Sfx => (&ic::VOLUME_2, "Sound Effects — Coming soon", "Quick SFX previews from Freesound & Pixabay Audio are planned next."),
+            _ => (&ic::MUSIC, "Music — Coming soon", "Royalty-free background tracks for Premiere Pro are planned next."),
+        };
+        grid_col = grid_col.child(
+            col()
+                .key("media-stub-card")
+                .w_full()
+                .min_w(0.0)
+                .padding(24.0)
+                .gap(8.0)
+                .center()
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .border(p.hair, k.c.border_muted)
+                .child(icon_glyph(st_ic, 24.0, k.c.icon_muted))
+                .child(text(title).font(p.heading()).color(k.c.text_base))
+                .child(
+                    text(desc)
+                        .font(p.caption())
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        );
+    } else if !s.show_saved && s.searching {
         // Clean shimmer skeleton grid while searching.
         for r_idx in 0..3 {
             let mut r = row().w_full().min_w(0.0).gap(10.0);
@@ -293,14 +427,23 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
             grid_col = grid_col.child(r);
         }
     } else if items.is_empty() {
-        let msg = if s.last_searched_query.is_empty() {
+        let msg = if s.show_saved {
+            "No saved items yet. Click the star on any image or GIF to save it here."
+        } else if s.last_searched_query.is_empty() {
             "Search images or GIFs above, click any item to cache it, double-click to enlarge, or drag onto Premiere Pro."
         } else {
             "No valid images found. Try adjusting filters or search terms."
         };
-        let empty_ic = match s.search_mode {
-            SearchMode::Images => &ic::IMAGE,
-            SearchMode::Gifs => &ic::FILM,
+        let empty_ic = if s.show_saved {
+            &ic::STAR
+        } else {
+            match s.search_mode {
+                SearchMode::Gifs => &ic::FILM,
+                SearchMode::Video => &ic::VIDEO,
+                SearchMode::Sfx => &ic::VOLUME_2,
+                SearchMode::Music => &ic::MUSIC,
+                SearchMode::Images => &ic::IMAGE,
+            }
         };
         grid_col = grid_col.child(
             row()
@@ -381,9 +524,39 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
         .child(search_bar)
         .children(autocomplete)
         .child(filter_bar)
-        .children((!s.statuses.is_empty()).then_some(status_row))
+        .child(stub_tabs)
+        .children(saved_pack_bar)
+        .children((!s.show_saved && !s.search_mode.is_stub() && !s.statuses.is_empty()).then_some(status_row))
         .child(grid_col)
         .children(selected_bar)
+}
+
+fn stub_chip(
+    s: &AppState,
+    p: Paint,
+    key: &'static str,
+    ic_ref: &'static rune::Icon,
+    label: &'static str,
+    mode: SearchMode,
+) -> El {
+    let k = p.k;
+    let active = !s.show_saved && s.search_mode == mode;
+    Button::new(label)
+        .variant(if active {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::GhostMuted
+        })
+        .icon(ic_ref)
+        .control_size(ControlSize::Small)
+        .pressed(active)
+        .help(format!("{label} (coming soon)"))
+        .on_press(move |s: &mut AppState| {
+            s.show_saved = false;
+            s.set_search_mode(mode);
+        })
+        .build(k)
+        .key(key)
 }
 
 fn shimmer_overlay(phase: f32) -> El {
@@ -473,18 +646,35 @@ fn media_card(s: &AppState, p: Paint, item: &MediaItem) -> El {
         item.extension.to_uppercase()
     };
 
+    let is_fav = s.favorites.contains(&item.id);
+    let fav_item = item.clone();
     let meta_row = row()
         .w_full()
         .min_w(0.0)
         .clip_x()
+        .gap(4.0)
         .justify_between()
         .center_y()
         .child(
-            text(format!("{} · {dims}", item.source_label))
-                .font(p.caption())
-                .color(k.c.text_muted)
+            el().grow(1.0)
                 .min_w(0.0)
-                .clip_x(),
+                .clip_x()
+                .child(
+                    text(format!("{} · {dims}", item.source_label))
+                        .font(p.caption())
+                        .color(k.c.text_muted),
+                ),
+        )
+        .child(
+            IconButton::new(&ic::STAR)
+                .label(if is_fav { "Unstar" } else { "Save" })
+                .help(if is_fav { "Remove from favorites" } else { "Save to favorites pack" })
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .pressed(is_fav)
+                .on_press(move |s: &mut AppState| s.toggle_favorite(&fav_item))
+                .build(k)
+                .key(format!("fav-{}", item.id)),
         );
 
     let mut card = col()

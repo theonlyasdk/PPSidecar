@@ -19,8 +19,8 @@ pub fn view(s: &AppState, p: Paint) -> El {
         .leading_icon(&ic::SEARCH)
         .leading_icon_size(16.0)
         .placeholder(match s.search_mode {
-            SearchMode::Images => "Search images, overlays, textures…",
             SearchMode::Gifs => "Search animated GIFs, reactions…",
+            _ => "Search images, overlays, textures…",
         })
         .on_edit(|s: &mut AppState| &mut s.home_query)
         .on_focus_change(|s: &mut AppState, focused, _| {
@@ -88,8 +88,8 @@ pub fn view(s: &AppState, p: Paint) -> El {
     });
 
     let mode_idx = match s.search_mode {
-        SearchMode::Images => 0,
         SearchMode::Gifs => 1,
+        _ => 0,
     };
     let mode_seg = SegmentedControl::new(&["Images", "GIFs"], Some(mode_idx))
         .key("home-mode-seg")
@@ -139,7 +139,7 @@ pub fn view(s: &AppState, p: Paint) -> El {
     let tool_cards = row()
         .key("home-tools")
         .w_full()
-        .gap(10.0)
+        .gap(8.0)
         .child(tool_card(
             p,
             "mod-media",
@@ -148,6 +148,15 @@ pub fn view(s: &AppState, p: Paint) -> El {
             "Media",
             "Search images and GIFs",
             |s, tx| s.navigate(Route::Media, tx),
+        ))
+        .child(tool_card(
+            p,
+            "mod-notes",
+            PinnedTab::Notes,
+            &ic::NOTEBOOK_PEN,
+            "Notes",
+            "Open Notepad",
+            |s, tx| s.navigate(Route::Notes, tx),
         ))
         .child(tool_card(
             p,
@@ -168,6 +177,7 @@ pub fn view(s: &AppState, p: Paint) -> El {
             |s, tx| s.navigate(Route::Settings(SettingsTab::General), tx),
         ));
 
+    let hotkey_keys = crate::config::hotkey_keys(&s.config.global_hotkey);
     let footer_row = row()
         .w_full()
         .justify_between()
@@ -192,7 +202,7 @@ pub fn view(s: &AppState, p: Paint) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(text("Toggle").font(p.caption()).color(k.c.text_muted))
-                .child(Keybind::new(&["CTRL", "SHIFT", "K"]).build(k)),
+                .child(Keybind::new(&hotkey_keys).build(k)),
         );
 
     col()

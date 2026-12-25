@@ -246,8 +246,38 @@ mod imp {
         unsafe { IsIconic(hwnd) != 0 }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HostApp {
+        PremierePro,
+        AfterEffects,
+        DaVinciResolve,
+    }
+
+    impl HostApp {
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::PremierePro => "Premiere Pro",
+                Self::AfterEffects => "After Effects",
+                Self::DaVinciResolve => "DaVinci Resolve",
+            }
+        }
+
+        pub fn matches_exe(exe_lower: &str) -> Option<Self> {
+            if exe_lower.contains("adobe premiere pro") {
+                Some(Self::PremierePro)
+            } else if exe_lower.contains("afterfx") {
+                Some(Self::AfterEffects)
+            } else if exe_lower == "resolve.exe" || exe_lower.contains("davinci resolve") {
+                Some(Self::DaVinciResolve)
+            } else {
+                None
+            }
+        }
+    }
+
     struct SearchBest {
         hwnd: *mut c_void,
+        host: HostApp,
         area: i64,
     }
 
@@ -259,7 +289,7 @@ mod imp {
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if let Some(exe) = exe_name_for_pid(pid) {
-                if exe.contains("adobe premiere pro") {
+                if let Some(host) = HostApp::matches_exe(&exe) {
                     let mut r = Rect::default();
                     if GetWindowRect(hwnd, &mut r) != 0 {
                         let w = (r.right - r.left).max(0) as i64;
@@ -270,6 +300,7 @@ mod imp {
                             if area > best.area {
                                 best.area = area;
                                 best.hwnd = hwnd;
+                                best.host = host;
                             }
                         }
                     }
@@ -279,15 +310,102 @@ mod imp {
         }
     }
 
-    pub fn find_premiere_window() -> Option<*mut c_void> {
+    pub fn find_host_window() -> Option<(HostApp, *mut c_void)> {
         let mut best = SearchBest {
             hwnd: std::ptr::null_mut(),
+            host: HostApp::PremierePro,
             area: 0,
         };
         unsafe {
             EnumWindows(enum_ppro_cb, (&mut best as *mut SearchBest) as isize);
         }
-        if best.hwnd.is_null() { None } else { Some(best.hwnd) }
+        if best.hwnd.is_null() {
+            None
+        } else {
+            Some((best.host, best.hwnd))
+        }
+    }
+
+    pub fn find_premiere_window() -> Option<*mut c_void> {
+        find_host_window().map(|(_, h)| h)
+    }
+
+    pub fn is_any_host_installed() -> bool {
+        if is_premiere_installed() {
+            return true;
+        }
+        for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+            if let Ok(base) = std::env::var(var) {
+                let adobe = std::path::Path::new(&base).join("Adobe");
+                if let Ok(entries) = std::fs::read_dir(&adobe) {
+                    for e in entries.flatten() {
+                        let name = e.file_name().to_string_lossy().to_lowercase();
+                        if name.contains("after effects") {
+                            return true;
+                        }
+                    }
+                }
+                let bm = std::path::Path::new(&base)
+                    .join("Blackmagic Design")
+                    .join("DaVinci Resolve")
+                    .join("Resolve.exe");
+                if bm.is_file() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "user32")]
+        extern "system" {
+            fn OpenClipboard(hwnd: *mut c_void) -> i32;
+            fn CloseClipboard() -> i32;
+            fn EmptyClipboard() -> i32;
+            fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+            fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+            fn GlobalUnlock(mem: *mut c_void) -> i32;
+            fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+        }
+        const CF_UNICODETEXT: u32 = 13;
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        let wide: Vec<u16> = std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let bytes = wide.len() * 2;
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return Err("Clipboard is busy".into());
+            }
+            EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                CloseClipboard();
+                return Err("Out of memory".into());
+            }
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return Err("Failed to lock clipboard memory".into());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return Err("Failed to write clipboard".into());
+            }
+            CloseClipboard();
+            Ok(())
+        }
     }
 
     struct SearchSelf {
@@ -781,7 +899,19 @@ mod imp {
     pub fn extended_window_rect(_: *mut c_void) -> Option<(i32, i32, i32, i32)> { None }
     pub fn set_window_rect(_: *mut c_void, _: i32, _: i32, _: i32, _: i32) {}
     pub fn is_minimized(_: *mut c_void) -> bool { false }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HostApp {
+        PremierePro,
+        AfterEffects,
+        DaVinciResolve,
+    }
+    impl HostApp {
+        pub fn label(self) -> &'static str { "Premiere Pro" }
+    }
+    pub fn find_host_window() -> Option<(HostApp, *mut c_void)> { None }
     pub fn find_premiere_window() -> Option<*mut c_void> { None }
+    pub fn is_any_host_installed() -> bool { false }
+    pub fn copy_text_to_clipboard(_: &str) -> Result<(), String> { Ok(()) }
     pub fn find_self_window() -> Option<*mut c_void> { None }
     pub fn get_run_at_startup() -> bool { false }
     pub fn set_window_icon_from_ico(_: *mut c_void, _: &[u8]) {}

@@ -2,10 +2,11 @@ use crate::cache;
 use crate::state::AppState;
 use crate::ui::components::{Paint, icon_glyph};
 use crate::ui::icons as ic;
-use rune::{El, Tx, col, el, row, text};
+use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 
 pub const TOOLBAR_H: f32 = 42.0;
+pub const BOOKMARKS_BAR_H: f32 = 28.0;
 pub const DOWNLOADS_BAR_H: f32 = 34.0;
 
 pub fn view(s: &AppState, p: Paint) -> El {
@@ -68,6 +69,20 @@ pub fn view(s: &AppState, p: Paint) -> El {
                 .on_press(|s: &mut AppState| s.navigate_browser())
                 .build(k)
                 .key("br-go"),
+        )
+        .child(
+            IconButton::new(&ic::STAR)
+                .label("Bookmark")
+                .help("Bookmark / unbookmark current site")
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Large)
+                .pressed({
+                    let norm = crate::browser::normalize_url(&s.browser_url.text);
+                    s.config.bookmarks.iter().any(|b| b.url == norm)
+                })
+                .on_press(|s: &mut AppState| s.toggle_current_bookmark())
+                .build(k)
+                .key("br-bookmark"),
         )
         .child(
             IconButton::new(&ic::LOCK)
@@ -176,12 +191,54 @@ pub fn view(s: &AppState, p: Paint) -> El {
             )
     });
 
+    let bookmarks_bar = (!s.config.bookmarks.is_empty()).then(|| {
+        let mut bar = row()
+            .key("browser-bookmarks-bar")
+            .w_full()
+            .h(BOOKMARKS_BAR_H)
+            .px(8.0)
+            .gap(4.0)
+            .center_y()
+            .scroll(ScrollSpec::default())
+            .fill(k.c.bg_base)
+            .border_sides([0.0, 0.0, p.hair, 0.0], k.c.border_muted);
+        for (idx, bm) in s.config.bookmarks.iter().enumerate() {
+            let url = bm.url.clone();
+            bar = bar.child(
+                row()
+                    .key(format!("bm-chip-{idx}"))
+                    .role("button")
+                    .label(bm.title.clone())
+                    .help(format!("Open {} (right-click to remove)", bm.url))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .h(20.0)
+                    .px(7.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .hover(k.c.hover)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_url_in_browser(&url, tx))
+                    .on_secondary_press(move |s: &mut AppState, _, _| s.remove_bookmark(idx))
+                    .child(icon_glyph(&ic::BOOKMARK, 11.0, k.c.icon_muted))
+                    .child(
+                        text(bm.title.clone())
+                            .font(p.micro())
+                            .color(k.c.text_muted)
+                            .a11y_hidden(),
+                    ),
+            );
+        }
+        bar
+    });
+
     col()
         .key("browser-view")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(toolbar)
+        .children(bookmarks_bar)
         .child(viewport_placeholder)
         .children(downloads_bar)
 }

@@ -15,6 +15,7 @@ fn tab_icon(tab: PinnedTab) -> &'static Icon {
     match tab {
         PinnedTab::Home => &ic::HOME,
         PinnedTab::Media => &ic::LAYOUT_GRID,
+        PinnedTab::Notes => &ic::NOTEBOOK_PEN,
         PinnedTab::Browser => &ic::GLOBE,
         PinnedTab::Settings => &ic::SETTINGS,
     }
@@ -24,6 +25,7 @@ fn tab_route(tab: PinnedTab) -> Route {
     match tab {
         PinnedTab::Home => Route::Home,
         PinnedTab::Media => Route::Media,
+        PinnedTab::Notes => Route::Notes,
         PinnedTab::Browser => Route::Browser,
         PinnedTab::Settings => Route::Settings(SettingsTab::General),
     }
@@ -33,6 +35,7 @@ fn tab_tooltip(tab: PinnedTab) -> &'static str {
     match tab {
         PinnedTab::Home => "Open Home (right-click to customize)",
         PinnedTab::Media => "Search images and GIFs (right-click to customize)",
+        PinnedTab::Notes => "Open Notepad (right-click to customize)",
         PinnedTab::Browser => "Open web browser (right-click to customize)",
         PinnedTab::Settings => "Open preferences (right-click to customize)",
     }
@@ -105,6 +108,12 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
                     .key("menu-media")
                     .icon(&ic::LAYOUT_GRID)
                     .on_select_tx(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Media, tx)),
+            )
+            .item(
+                MenuItem::new("Notes")
+                    .key("menu-notes")
+                    .icon(&ic::NOTEBOOK_PEN)
+                    .on_select_tx(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Notes, tx)),
             )
             .item(
                 MenuItem::new("Browser")
@@ -235,6 +244,37 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
                     |s, tx| s.navigate(Route::Media, tx),
                 ));
         }
+        Route::Notes => {
+            breadcrumb = breadcrumb
+                .child(
+                    row()
+                        .key("crumb-root")
+                        .role("button")
+                        .label("PPSidecar")
+                        .help("Go to Home")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .h(22.0)
+                        .px(4.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .hover(k.c.hover)
+                        .press(k.c.pressed)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Home, tx))
+                        .child(icon_glyph(&ic::PPSIDECAR_LOGO, 14.0, k.c.text_base))
+                        .child(text("PPSidecar").font(p.ui()).color(k.c.text_muted).a11y_hidden()),
+                )
+                .child(crumb_sep(p))
+                .child(crumb_link(
+                    p,
+                    "crumb-notes",
+                    "Notes",
+                    "Notes",
+                    true,
+                    |s, tx| s.navigate(Route::Notes, tx),
+                ));
+        }
         Route::Browser => {
             breadcrumb = breadcrumb
                 .child(
@@ -324,24 +364,38 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
         .build(k)
         .key("win-pin");
 
-    let mut right_actions = row().center_y().gap(2.0);
-    // Only show dock controls when Adobe Premiere Pro is actively open.
+    let palette_btn = IconButton::new(&ic::COMMAND)
+        .label("Command palette")
+        .help("Open command palette (Ctrl+K)")
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .on_press(|s: &mut AppState| s.open_palette())
+        .build(k)
+        .key("win-palette");
+
+    let mut right_actions = row().center_y().gap(2.0).child(palette_btn);
+    // Only show dock controls when a supported editing host is actively open.
     if s.premiere_open {
-        let (dock_ic, dock_tip) = match s.config.dock_mode {
-            DockMode::Off => (&ic::PANEL_RIGHT_CLOSE, "Dock to Premiere Pro (Right)"),
-            DockMode::Right => (&ic::PANEL_RIGHT_CLOSE, "Collapse docked strip"),
-            DockMode::Left => (&ic::PANEL_LEFT_CLOSE, "Collapse docked strip"),
+        let host = s.host_label;
+        let dock_tip = match s.config.dock_mode {
+            DockMode::Off => format!("Dock to {host} (Right)"),
+            DockMode::Right | DockMode::Left => "Collapse docked strip".to_string(),
+        };
+        let dock_ic = match s.config.dock_mode {
+            DockMode::Left => &ic::PANEL_LEFT_CLOSE,
+            _ => &ic::PANEL_RIGHT_CLOSE,
         };
         let dock_btn = IconButton::new(dock_ic)
-            .label("Dock to Premiere")
+            .label("Dock to host")
             .help(dock_tip)
             .variant(IconButtonVariant::Ghost)
             .control_size(ControlSize::Regular)
             .pressed(s.config.dock_mode != DockMode::Off)
             .on_press(|s: &mut AppState| {
                 if s.config.dock_mode == DockMode::Off {
+                    let host = s.host_label;
                     s.set_dock_mode(DockMode::Right);
-                    s.show_toast("Docked to Premiere Pro (Right)", false);
+                    s.show_toast(format!("Docked to {host} (Right)"), false);
                 } else {
                     s.set_collapsed(true);
                 }
@@ -547,6 +601,62 @@ pub fn left_rail(s: &AppState, p: Paint) -> El {
 /// Startup non-blocking status banner (missing Premiere Pro warning or Bridge install offer).
 pub fn startup_banner(s: &AppState, p: Paint) -> Option<El> {
     let k = p.k;
+    if let Some(upd) = &s.update_available {
+        if !s.dismiss_update_banner {
+            return Some(
+                row()
+                    .key("update-banner")
+                    .w_full()
+                    .min_h(36.0)
+                    .px(12.0)
+                    .py(5.0)
+                    .gap(8.0)
+                    .center_y()
+                    .justify_between()
+                    .fill(k.c.layer_01)
+                    .border_sides([0.0, 0.0, p.hair, 0.0], k.c.border_muted)
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(icon_glyph(&ic::DOWNLOAD, 14.0, k.c.icon_base))
+                            .child(
+                                text(format!("PPSidecar v{} is available", upd.version))
+                                    .font(p.caption())
+                                    .color(k.c.text_base),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(4.0)
+                            .center_y()
+                            .child(
+                                Button::new(if s.update_downloading { "Updating…" } else { "Update" })
+                                    .variant(ButtonVariant::Contrast)
+                                    .control_size(ControlSize::Small)
+                                    .disabled(s.update_downloading)
+                                    .help("Download and install the latest version")
+                                    .on_press(|s: &mut AppState| s.install_available_update())
+                                    .build(k)
+                                    .key("update-install-btn"),
+                            )
+                            .child(
+                                IconButton::new(&ic::X)
+                                    .label("Dismiss")
+                                    .help("Dismiss")
+                                    .variant(IconButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut AppState| s.dismiss_update_banner = true)
+                                    .build(k)
+                                    .key("update-dismiss-btn"),
+                            ),
+                    ),
+            );
+        }
+    }
+
     if !s.premiere_installed && !s.dismiss_ppro_warning {
         return Some(
             row()

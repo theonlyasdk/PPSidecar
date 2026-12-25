@@ -2,10 +2,13 @@ use crate::browser;
 use crate::browser::cookies::{DetectedBrowser, ImportedCookie};
 use crate::browser::webview2::{BrowserEvent, WebView2Host};
 use crate::cache::{self, CacheRequest, CacheStats, ImportQueueItem};
-use crate::config::{self, AppConfig, DockMode, PinnedTab, SearchMode};
+use crate::config::{self, AppConfig, BrowserBookmark, DockMode, PinnedTab, SearchMode};
+use crate::favorites::{self, FavoritesStore};
+use crate::notes::{self, NotesStore};
 use crate::platform::bridge;
 use crate::platform::docking::{DockRuntime, EDGE_OVERHANG, MIN_EXPANDED_WIDTH};
 use crate::platform::tray::TrayHandles;
+use crate::platform::updater::{self, UpdateInfo};
 use crate::platform::win32;
 use crate::providers::{self, CacheState, MediaItem, ProviderStatus};
 use rune::{AnimationControl, AppHandle, Image, ImageCache, PointerPress, TextEdit, Tx, Waker};
@@ -41,6 +44,7 @@ impl SettingsTab {
 pub enum Route {
     Home,
     Media,
+    Notes,
     Browser,
     Settings(SettingsTab),
 }
@@ -127,9 +131,11 @@ pub struct SharedRuntime {
     pub dragging: Arc<AtomicBool>,
     pub expanded_width: Arc<AtomicI32>,
     pub browser_auto_import: Arc<AtomicBool>,
+    pub browser_adblock: Arc<AtomicBool>,
     pub premiere_open: Arc<AtomicBool>,
     pub dock_attached: Arc<AtomicBool>,
     pub watcher_active: Arc<AtomicBool>,
+    pub host_label: Arc<Mutex<&'static str>>,
     pub override_root: Arc<Mutex<Option<String>>>,
     pub dock_rt: Arc<Mutex<DockRuntime>>,
 }
@@ -152,9 +158,11 @@ impl SharedRuntime {
                     .clamp(MIN_EXPANDED_WIDTH, crate::platform::docking::MAX_EXPANDED_WIDTH),
             )),
             browser_auto_import: Arc::new(AtomicBool::new(cfg.browser_auto_import)),
+            browser_adblock: Arc::new(AtomicBool::new(cfg.browser_adblock)),
             premiere_open: Arc::new(AtomicBool::new(false)),
             dock_attached: Arc::new(AtomicBool::new(false)),
             watcher_active: Arc::new(AtomicBool::new(false)),
+            host_label: Arc::new(Mutex::new("Premiere Pro")),
             override_root: Arc::new(Mutex::new(override_opt)),
             dock_rt: Arc::new(Mutex::new(DockRuntime::default())),
         }
@@ -219,10 +227,30 @@ pub struct AppState {
 
     pub premiere_installed: bool,
     pub premiere_open: bool,
+    pub host_label: &'static str,
     pub dock_attached: bool,
     pub bridge_installed: bool,
+    pub bridge_version: Option<String>,
     pub dismiss_ppro_warning: bool,
     pub dismiss_bridge_offer: bool,
+
+    pub favorites: FavoritesStore,
+    pub show_saved: bool,
+    pub active_pack_filter: Option<String>,
+    pub new_pack_name: TextEdit,
+
+    pub notes: NotesStore,
+    pub note_title_edit: TextEdit,
+    pub note_body_edit: TextEdit,
+
+    pub palette_open: bool,
+    pub palette_query: TextEdit,
+    pub palette_selected: usize,
+
+    pub update_available: Option<UpdateInfo>,
+    pub update_checking: bool,
+    pub update_downloading: bool,
+    pub dismiss_update_banner: bool,
 
     pub toast: Option<(String, bool, Instant)>,
     pub run_at_startup: bool,
@@ -260,14 +288,27 @@ impl AppState {
         let browser_initial = "https://www.google.com/imghp";
         let webview = WebView2Host::new(
             shared.browser_auto_import.clone(),
+            shared.browser_adblock.clone(),
             shared.override_root.clone(),
             http.clone(),
             tokio_rt.handle().clone(),
         );
-        let premiere_installed = win32::is_premiere_installed();
-        let premiere_open = win32::find_premiere_window().is_some();
+        let premiere_installed = win32::is_any_host_installed();
+        let host_found = win32::find_host_window();
+        let premiere_open = host_found.is_some();
+        let host_label = host_found.map(|(h, _)| h.label()).unwrap_or("Premiere Pro");
+        if let Ok(mut g) = shared.host_label.lock() {
+            *g = host_label;
+        }
         shared.premiere_open.store(premiere_open, Ordering::Relaxed);
         let bridge_installed = bridge::is_bridge_installed();
+        let bridge_version = bridge::installed_bridge_version();
+        let favorites = favorites::load(config.override_root_opt());
+        let notes = notes::load(config.override_root_opt());
+        let (init_nt, init_nb) = notes
+            .active()
+            .map(|n| (n.title.clone(), n.body.clone()))
+            .unwrap_or_default();
         let detected_browsers = browser::cookies::detect_browsers();
         let selected_browser_id = detected_browsers.first().map(|b| b.id.clone());
         Self {
@@ -319,10 +360,26 @@ impl AppState {
             pending_cookies: Vec::new(),
             premiere_installed,
             premiere_open,
+            host_label,
             dock_attached: false,
             bridge_installed,
+            bridge_version,
             dismiss_ppro_warning: false,
             dismiss_bridge_offer: false,
+            favorites,
+            show_saved: false,
+            active_pack_filter: None,
+            new_pack_name: TextEdit::new(""),
+            notes,
+            note_title_edit: TextEdit::new(init_nt),
+            note_body_edit: TextEdit::new(init_nb),
+            palette_open: false,
+            palette_query: TextEdit::new(""),
+            palette_selected: 0,
+            update_available: None,
+            update_checking: false,
+            update_downloading: false,
+            dismiss_update_banner: false,
             toast: None,
             run_at_startup: win32::get_run_at_startup(),
             collapsed_ui: false,
@@ -376,6 +433,7 @@ impl AppState {
         match route {
             Route::Settings(SettingsTab::Storage) => {
                 self.bridge_installed = bridge::is_bridge_installed();
+                self.bridge_version = bridge::installed_bridge_version();
                 self.refresh_cache_stats();
             }
             Route::Settings(SettingsTab::Browser) => {
@@ -434,6 +492,7 @@ impl AppState {
             && self.pin_ctx_menu.is_none()
             && self.toast.is_none()
             && self.lightbox_id.is_none()
+            && !self.palette_open
     }
 
     pub fn set_ui_scale(&mut self, scale: f32) {
@@ -1117,13 +1176,284 @@ impl AppState {
         match bridge::install_bridge() {
             Ok(_) => {
                 self.bridge_installed = true;
+                self.bridge_version = bridge::installed_bridge_version();
                 self.dismiss_bridge_offer = true;
-                self.show_toast("Premiere Bridge installed — restart Premiere Pro", false);
+                self.show_toast("Bridge installed — restart Premiere / After Effects", false);
             }
             Err(e) => {
                 self.show_toast(e, true);
             }
         }
+    }
+
+    // ---- Favorites / Saved Collections ----
+    pub fn toggle_favorite(&mut self, item: &MediaItem) {
+        let pack_id = self
+            .active_pack_filter
+            .clone()
+            .unwrap_or_else(|| "saved".to_string());
+        let added = self.favorites.toggle_in_pack(&pack_id, item);
+        if self.persist_config {
+            favorites::save(&self.favorites, self.config.override_root_opt());
+        }
+        self.show_toast(
+            if added { "Saved to favorites" } else { "Removed from favorites" },
+            false,
+        );
+    }
+
+    pub fn create_favorite_pack(&mut self) {
+        let name = self.new_pack_name.text.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(id) = self.favorites.add_pack(&name) {
+            self.new_pack_name = TextEdit::new("");
+            self.active_pack_filter = Some(id);
+            if self.persist_config {
+                favorites::save(&self.favorites, self.config.override_root_opt());
+            }
+            self.show_toast(format!("Created pack \"{name}\""), false);
+        }
+    }
+
+    pub fn delete_favorite_pack(&mut self, pack_id: &str) {
+        if self.favorites.remove_pack(pack_id) {
+            if self.active_pack_filter.as_deref() == Some(pack_id) {
+                self.active_pack_filter = None;
+            }
+            if self.persist_config {
+                favorites::save(&self.favorites, self.config.override_root_opt());
+            }
+            self.show_toast("Deleted pack", false);
+        }
+    }
+
+    // ---- Notepad ----
+    pub fn select_note(&mut self, id: &str) {
+        self.autosave_active_note();
+        self.notes.active_id = id.to_string();
+        if let Some(n) = self.notes.active() {
+            self.note_title_edit = TextEdit::new(n.title.clone());
+            self.note_body_edit = TextEdit::new(n.body.clone());
+        }
+        if self.persist_config {
+            notes::save(&self.notes, self.config.override_root_opt());
+        }
+    }
+
+    pub fn create_new_note(&mut self) {
+        self.autosave_active_note();
+        self.notes.create_note();
+        if let Some(n) = self.notes.active() {
+            self.note_title_edit = TextEdit::new(n.title.clone());
+            self.note_body_edit = TextEdit::new(n.body.clone());
+        }
+        if self.persist_config {
+            notes::save(&self.notes, self.config.override_root_opt());
+        }
+    }
+
+    pub fn delete_active_note(&mut self) {
+        self.notes.delete_active();
+        if let Some(n) = self.notes.active() {
+            self.note_title_edit = TextEdit::new(n.title.clone());
+            self.note_body_edit = TextEdit::new(n.body.clone());
+        }
+        if self.persist_config {
+            notes::save(&self.notes, self.config.override_root_opt());
+        }
+        self.show_toast("Deleted note", false);
+    }
+
+    pub fn autosave_active_note(&mut self) {
+        self.notes
+            .touch_active(&self.note_title_edit.text, &self.note_body_edit.text);
+        if self.persist_config {
+            notes::save(&self.notes, self.config.override_root_opt());
+        }
+    }
+
+    pub fn copy_active_note(&mut self) {
+        match win32::copy_text_to_clipboard(&self.note_body_edit.text) {
+            Ok(()) => self.show_toast("Copied note to clipboard", false),
+            Err(e) => self.show_toast(e, true),
+        }
+    }
+
+    // ---- Browser bookmarks & adblock ----
+    pub fn toggle_current_bookmark(&mut self) {
+        let url = browser::normalize_url(&self.browser_url.text);
+        if let Some(pos) = self.config.bookmarks.iter().position(|b| b.url == url) {
+            self.config.bookmarks.remove(pos);
+            self.show_toast("Removed bookmark", false);
+        } else {
+            let title = reqwest::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
+                .unwrap_or_else(|| "Site".into());
+            self.config.bookmarks.push(BrowserBookmark { title, url });
+            self.show_toast("Bookmarked site", false);
+        }
+        self.save_config();
+    }
+
+    pub fn remove_bookmark(&mut self, idx: usize) {
+        if idx < self.config.bookmarks.len() {
+            self.config.bookmarks.remove(idx);
+            self.save_config();
+        }
+    }
+
+    pub fn set_browser_adblock(&mut self, enabled: bool) {
+        self.config.browser_adblock = enabled;
+        self.shared.browser_adblock.store(enabled, Ordering::Relaxed);
+        self.save_config();
+    }
+
+    // ---- Global hotkey & Command palette ----
+    pub fn set_global_hotkey(&mut self, chord: &str) {
+        self.config.global_hotkey = chord.to_string();
+        self.save_config();
+        self.show_toast("Shortcut saved — restart PPSidecar to apply", false);
+    }
+
+    pub fn open_palette(&mut self) {
+        self.open_overlay = None;
+        self.pin_ctx_menu = None;
+        self.palette_open = true;
+        self.palette_query = TextEdit::new("");
+        self.palette_selected = 0;
+        if self.route == Route::Browser {
+            self.webview.set_bounds_and_visible(self.browser_rect_px.get(), false);
+        }
+    }
+
+    pub fn close_palette(&mut self) {
+        self.palette_open = false;
+        if self.route == Route::Browser {
+            self.sync_webview(true);
+        }
+    }
+
+    pub fn execute_palette_action(&mut self, item: crate::ui::palette::PaletteItem, tx: &mut Tx) {
+        use crate::ui::palette::PaletteAction;
+        self.palette_open = false;
+        match item.action {
+            PaletteAction::Go(route) => {
+                if item.key == "mode-saved" {
+                    self.show_saved = true;
+                } else if route == Route::Media {
+                    self.show_saved = false;
+                }
+                self.navigate(route, tx);
+            }
+            PaletteAction::SearchMode(mode) => {
+                self.show_saved = false;
+                self.set_search_mode(mode);
+                self.navigate(Route::Media, tx);
+            }
+            PaletteAction::NewNote => {
+                self.create_new_note();
+                self.navigate(Route::Notes, tx);
+            }
+            PaletteAction::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+            }
+            PaletteAction::TogglePin => {
+                self.set_pinned(!self.config.always_on_top);
+            }
+            PaletteAction::CheckUpdate => {
+                self.check_for_updates(true);
+            }
+            PaletteAction::OpenDownloads => {
+                let dir = cache::resolve_downloads_dir(self.config.override_root_opt());
+                if let Err(e) = cache::open_folder_sync(&dir) {
+                    self.show_toast(e, true);
+                }
+            }
+            PaletteAction::OpenBookmark(url) => {
+                self.open_url_in_browser(&url, tx);
+            }
+        }
+    }
+
+    // ---- GitHub Releases auto-updater ----
+    pub fn set_auto_check_updates(&mut self, enabled: bool) {
+        self.config.auto_check_updates = enabled;
+        self.save_config();
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.update_checking = true;
+        let http = self.http.clone();
+        self.tokio_rt.spawn(async move {
+            let res = updater::check_for_update(&http).await;
+            handle.update_if(move |s, _| {
+                s.update_checking = false;
+                match res {
+                    Ok(Some(info)) => {
+                        let ver = info.version.clone();
+                        s.update_available = Some(info);
+                        s.dismiss_update_banner = false;
+                        s.show_toast(format!("Update available: v{ver}"), false);
+                    }
+                    Ok(None) => {
+                        s.update_available = None;
+                        if manual {
+                            s.show_toast("You're on the latest version", false);
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            s.show_toast(format!("Update check failed: {e}"), true);
+                        }
+                    }
+                }
+                true
+            });
+        });
+    }
+
+    pub fn install_available_update(&mut self) {
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        let Some(asset_url) = info.asset_url else {
+            let _ = win32::open_external_url(&info.release_url);
+            return;
+        };
+        if self.update_downloading {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.update_downloading = true;
+        self.show_toast(format!("Downloading v{}…", info.version), false);
+        let http = self.http.clone();
+        self.tokio_rt.spawn(async move {
+            let res = updater::download_and_install(&http, &asset_url).await;
+            handle.update_if(move |s, tx| {
+                s.update_downloading = false;
+                match res {
+                    Ok(()) => {
+                        s.shared.exiting.store(true, Ordering::Relaxed);
+                        tx.quit();
+                    }
+                    Err(e) => {
+                        s.show_toast(format!("Update failed: {e}"), true);
+                    }
+                }
+                true
+            });
+        });
     }
 
     pub fn refresh_detected_browsers(&mut self) {
@@ -1293,6 +1623,12 @@ impl AppState {
             if dock_att != self.dock_attached {
                 self.dock_attached = dock_att;
                 changed = true;
+            }
+            if let Ok(g) = self.shared.host_label.lock() {
+                if *g != self.host_label {
+                    self.host_label = *g;
+                    changed = true;
+                }
             }
         }
 

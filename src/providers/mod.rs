@@ -432,6 +432,7 @@ pub async fn search_all(
                 }
             }
         }
+        SearchMode::Video | SearchMode::Sfx | SearchMode::Music => {}
     }
 
     // Deduplicate by normalized URL (without query params) and compute quality score

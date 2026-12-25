@@ -3,6 +3,8 @@ pub mod components;
 pub mod home;
 pub mod icons;
 pub mod media_grid;
+pub mod notes;
+pub mod palette;
 pub mod settings;
 pub mod shell;
 
@@ -59,7 +61,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let br_top_pt = shell::TITLEBAR_H
         + (if show_tabs { shell::NAVBAR_H } else { 0.0 })
         + banner_h
-        + browser::TOOLBAR_H;
+        + browser::TOOLBAR_H
+        + (if s.config.bookmarks.is_empty() { 0.0 } else { browser::BOOKMARKS_BAR_H });
     let br_bottom_pad = if s.browser_downloads.is_empty() {
         0.0
     } else {
@@ -78,6 +81,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let body = match s.route {
         Route::Home => home::view(s, p),
         Route::Media => media_grid::view(s, p, avail_w, &mut overlays),
+        Route::Notes => notes::view(s, p),
         Route::Browser => browser::view(s, p),
         Route::Settings(tab) => settings::view(s, p, tab, avail_w, &mut overlays),
     };
@@ -85,6 +89,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let title = shell::titlebar(s, p, insets, &mut overlays);
     let nav = show_tabs.then(|| shell::navbar(s, p));
     shell::pin_context_menu(s, p, &mut overlays);
+    if s.palette_open {
+        overlays.push(palette::overlay(s, p));
+    }
 
     let workspace = row()
         .w_full()
@@ -101,9 +108,24 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .pr(right_overhang)
         .fill(p.k.c.bg_base)
         .on_key_preview(|s: &mut AppState, ev, tx: &mut Tx| {
-            if ev.key == rune::Key::Escape && s.lightbox_id.is_some() {
-                s.close_lightbox(tx);
+            let is_k = matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("k"));
+            if is_k && ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt {
+                if s.palette_open {
+                    s.close_palette();
+                } else {
+                    s.open_palette();
+                }
                 return true;
+            }
+            if ev.key == rune::Key::Escape {
+                if s.palette_open {
+                    s.close_palette();
+                    return true;
+                }
+                if s.lightbox_id.is_some() {
+                    s.close_lightbox(tx);
+                    return true;
+                }
             }
             false
         })

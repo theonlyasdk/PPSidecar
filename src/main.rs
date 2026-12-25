@@ -3,6 +3,8 @@
 mod browser;
 mod cache;
 mod config;
+mod favorites;
+mod notes;
 mod platform;
 mod providers;
 mod state;
@@ -57,13 +59,23 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
                 styled_for = Some(self_hwnd);
             }
 
-            // Always monitor whether Adobe Premiere Pro is open so the dock button
-            // and docking behavior automatically enable/disable.
+            // Always monitor whether a supported editing host (Premiere Pro, After Effects,
+            // DaVinci Resolve) is open so the dock button & docking behavior enable/disable.
             let ppro_valid = cached_ppro_hwnd
                 .map(win32::is_valid_visible_window)
                 .unwrap_or(false);
             if !ppro_valid || last_ppro_scan.elapsed() >= Duration::from_secs(1) {
-                cached_ppro_hwnd = win32::find_premiere_window();
+                let found = win32::find_host_window();
+                cached_ppro_hwnd = found.map(|(_, h)| h);
+                if let Some((host, _)) = found {
+                    if let Ok(mut g) = shared.host_label.lock() {
+                        let next = host.label();
+                        if *g != next {
+                            *g = next;
+                            handle.wake();
+                        }
+                    }
+                }
                 last_ppro_scan = Instant::now();
             }
             let is_ppro_open = cached_ppro_hwnd.is_some();
@@ -293,6 +305,29 @@ fn setup(s: &mut AppState, waker: rune::Waker) {
     if let Some(handle) = s.app_handle.clone() {
         start_dock_watcher(s.shared.clone(), handle);
     }
+
+    // Auto-update an already-installed Bridge if its version does not match PPSidecar.
+    if let Some(res) = crate::platform::bridge::auto_update_bridge_if_needed() {
+        match res {
+            Ok(_) => {
+                s.bridge_installed = true;
+                s.bridge_version = crate::platform::bridge::installed_bridge_version();
+                s.show_toast(
+                    format!(
+                        "Bridge auto-updated to v{} — restart host app",
+                        crate::platform::bridge::BRIDGE_VERSION
+                    ),
+                    false,
+                );
+            }
+            Err(e) => s.show_toast(format!("Bridge auto-update failed: {e}"), true),
+        }
+    }
+
+    // Non-blocking GitHub Releases update check on startup.
+    if s.config.auto_check_updates {
+        s.check_for_updates(false);
+    }
 }
 
 fn poll(s: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
@@ -440,6 +475,21 @@ fn main() {
                 s.route = Route::Media;
                 s.search_mode = config::SearchMode::Gifs;
             }),
+            ("media-saved", |s| {
+                s.route = Route::Media;
+                s.show_saved = true;
+            }),
+            ("media-video-stub", |s| {
+                s.route = Route::Media;
+                s.search_mode = config::SearchMode::Video;
+            }),
+            ("notes", |s| {
+                s.route = Route::Notes;
+            }),
+            ("palette", |s| {
+                s.route = Route::Home;
+                s.palette_open = true;
+            }),
             ("browser", |s| s.route = Route::Browser),
             ("settings", |s| {
                 s.premiere_open = true;
@@ -488,13 +538,15 @@ fn main() {
         ..AppSpec::new("PPSidecar", (initial_width, 760.0), || unreachable!(), ui::view)
     };
 
+    let hotkey_static: &'static str = Box::leak(cfg.global_hotkey.clone().into_boxed_str());
+
     let app = App::new(spec)
         .window_options(win_opts)
         .titlebar(Titlebar::new(38.0))
         .font_smoothing(FontSmoothing::WindfoilChromium)
         .color_scheme(ColorScheme::Dark)
         .keep_running()
-        .global_shortcut("ctrl+shift+k", |s: &mut AppState, _| {
+        .global_shortcut(hotkey_static, |s: &mut AppState, _| {
             s.toggle_window_visibility();
         })
         .on_close_request(|s: &mut AppState, tx: &mut Tx| {

@@ -27,7 +27,7 @@ pub fn view(
             SettingsTab::Sources => sources_pane(s, p),
             SettingsTab::Browser => browser_pane(s, p, overlays),
             SettingsTab::Storage => storage_pane(s, p, overlays),
-            SettingsTab::About => about_pane(p),
+            SettingsTab::About => about_pane(s, p),
         }
     } else {
         search_results_pane(s, p, &q, overlays)
@@ -254,6 +254,24 @@ fn dock_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
         .build(p.k, overlays)
 }
 
+fn hotkey_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
+    let options: Vec<&'static str> = config::HOTKEY_PRESETS.iter().map(|(_, l)| *l).collect();
+    let current = config::hotkey_label(&s.config.global_hotkey);
+    Select::new("hotkey-select", &options)
+        .label("Toggle shortcut")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(current))
+        .open(s.is_overlay_open("hotkey-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("hotkey-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            let chord = config::hotkey_chord(v);
+            s.set_global_hotkey(chord);
+            s.open_overlay = None;
+        })
+        .build(p.k, overlays)
+}
+
 fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
     let pinned_rows: Vec<El> = PinnedTab::ALL
         .into_iter()
@@ -269,6 +287,7 @@ fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
             let ic_ref = match tab {
                 PinnedTab::Home => &ic::HOME,
                 PinnedTab::Media => &ic::LAYOUT_GRID,
+                PinnedTab::Notes => &ic::NOTEBOOK_PEN,
                 PinnedTab::Browser => &ic::GLOBE,
                 PinnedTab::Settings => &ic::SETTINGS,
             };
@@ -336,6 +355,21 @@ fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                     "Open at startup",
                     s.run_at_startup,
                     |s| s.toggle_run_at_startup(),
+                ),
+                setting_row(
+                    p,
+                    "win-hotkey-row",
+                    Some(&ic::COMMAND),
+                    "Toggle shortcut",
+                    hotkey_select(s, p, overlays),
+                ),
+                switch_row(
+                    p,
+                    "win-autoupdate",
+                    Some(&ic::REFRESH_CW),
+                    "Auto-check updates",
+                    s.config.auto_check_updates,
+                    |s| s.set_auto_check_updates(!s.config.auto_check_updates),
                 ),
             ],
         ));
@@ -496,7 +530,23 @@ fn browser_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
         );
     }
 
-    settings_section(p, "cookies-sec", "Cookie Import", cookie_rows)
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(settings_section(
+            p,
+            "browser-privacy-sec",
+            "Browsing",
+            [switch_row(
+                p,
+                "br-adblock-row",
+                Some(&ic::SHIELD),
+                "Block ads & trackers",
+                s.config.browser_adblock,
+                |s| s.set_browser_adblock(!s.config.browser_adblock),
+            )],
+        ))
+        .child(settings_section(p, "cookies-sec", "Cookie Import", cookie_rows))
 }
 
 fn storage_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
@@ -629,19 +679,48 @@ fn storage_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                     "br-bridge-row",
                     Some(&ic::PUZZLE),
                     if s.bridge_installed {
-                        "Extension (installed)"
+                        match &s.bridge_version {
+                            Some(v) => format!("Extension (v{v})"),
+                            None => "Extension (installed)".to_string(),
+                        }
                     } else {
-                        "Extension"
-                    },
+                        "Extension".to_string()
+                    }
+                    .as_str(),
                     bridge_btn,
                 ),
             ],
         ))
 }
 
-fn about_pane(p: Paint) -> El {
+fn about_pane(s: &AppState, p: Paint) -> El {
     let k = p.k;
     let title_style = rune::TextStyle::new(20.0, 700.0).lh(26.0).tracking(-0.02);
+
+    let update_btn = Button::new(if s.update_checking {
+        "Checking…"
+    } else if s.update_available.is_some() {
+        "Install update"
+    } else {
+        "Check for updates"
+    })
+    .variant(if s.update_available.is_some() {
+        ButtonVariant::Contrast
+    } else {
+        ButtonVariant::Neutral
+    })
+    .icon(&ic::REFRESH_CW)
+    .control_size(ControlSize::Small)
+    .disabled(s.update_checking || s.update_downloading)
+    .on_press(|s: &mut AppState| {
+        if s.update_available.is_some() {
+            s.install_available_update();
+        } else {
+            s.check_for_updates(true);
+        }
+    })
+    .build(k)
+    .key("about-update-btn");
 
     let view_source = row()
         .key("about-source-link")
@@ -727,7 +806,9 @@ fn about_pane(p: Paint) -> El {
                     text(format!("v{} · MIT License", env!("CARGO_PKG_VERSION")))
                         .font(p.micro())
                         .color(k.c.text_faint),
-                ),
+                )
+                .child(el().h(6.0))
+                .child(update_btn),
         )
         .child(el().grow(1.0))
         .child(
@@ -994,7 +1075,7 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
     }
 
     if matches(&["about", "version", "source", "license", "asdk", "author", "github"]) {
-        sections.push(about_pane(p));
+        sections.push(about_pane(s, p));
     }
 
     if sections.is_empty() {

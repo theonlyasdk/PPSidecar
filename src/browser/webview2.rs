@@ -148,6 +148,7 @@ mod imp {
         visible: bool,
         parent_hwnd: isize,
         auto_import: Arc<AtomicBool>,
+        adblock: Arc<AtomicBool>,
         override_root: Arc<Mutex<Option<String>>>,
         http: reqwest::Client,
         rt_handle: tokio::runtime::Handle,
@@ -158,6 +159,7 @@ mod imp {
     impl WebView2Host {
         pub fn new(
             auto_import: Arc<AtomicBool>,
+            adblock: Arc<AtomicBool>,
             override_root: Arc<Mutex<Option<String>>>,
             http: reqwest::Client,
             rt_handle: tokio::runtime::Handle,
@@ -171,6 +173,7 @@ mod imp {
                 visible: false,
                 parent_hwnd: 0,
                 auto_import,
+                adblock,
                 override_root,
                 http,
                 rt_handle,
@@ -213,6 +216,7 @@ mod imp {
 
             // Store initialized controller/webview back via thread-local slot on the STA UI thread.
             let auto_import = self.auto_import.clone();
+            let adblock = self.adblock.clone();
             let override_root = self.override_root.clone();
             let http = self.http.clone();
             let rt_handle = self.rt_handle.clone();
@@ -233,6 +237,7 @@ mod imp {
                             let events2 = events_for_env.clone();
                             let waker2 = waker_for_env.clone();
                             let auto_import2 = auto_import.clone();
+                            let adblock2 = adblock.clone();
                             let override_root2 = override_root.clone();
                             let http2 = http.clone();
                             let rt_handle2 = rt_handle.clone();
@@ -253,6 +258,7 @@ mod imp {
                                             &wv,
                                             parent_isize,
                                             auto_import2.clone(),
+                                            adblock2.clone(),
                                             override_root2.clone(),
                                             http2.clone(),
                                             rt_handle2.clone(),
@@ -422,11 +428,57 @@ mod imp {
         }
     }
 
+    const AD_TRACKER_HOSTS: &[&str] = &[
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "googletagmanager.com",
+        "google-analytics.com",
+        "adservice.google.com",
+        "pagead2.googlesyndication.com",
+        "taboola.com",
+        "outbrain.com",
+        "criteo.com",
+        "criteo.net",
+        "adnxs.com",
+        "pubmatic.com",
+        "rubiconproject.com",
+        "openx.net",
+        "scorecardresearch.com",
+        "hotjar.com",
+        "clarity.ms",
+        "mixpanel.com",
+        "amplitude.com",
+        "quantserve.com",
+        "popads.net",
+        "popcash.net",
+        "propellerads.com",
+        "mgid.com",
+        "revcontent.com",
+        "amazon-adsystem.com",
+        "media.net",
+        "adsrvr.org",
+    ];
+
+    fn is_blocked_tracker_url(url: &str) -> bool {
+        let lower = url.to_lowercase();
+        let Ok(parsed) = reqwest::Url::parse(&lower) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        AD_TRACKER_HOSTS
+            .iter()
+            .any(|bad| host == *bad || host.ends_with(&format!(".{bad}")))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn configure_webview(
         wv: &ICoreWebView2,
         parent_hwnd: isize,
         auto_import: Arc<AtomicBool>,
+        adblock: Arc<AtomicBool>,
         override_root: Arc<Mutex<Option<String>>>,
         http: reqwest::Client,
         rt_handle: tokio::runtime::Handle,
@@ -436,6 +488,82 @@ mod imp {
         let script_h = HSTRING::from(BROWSER_INIT_SCRIPT);
         let _ = unsafe {
             wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(script_h.as_ptr()), None)
+        };
+
+        // Block known ad/tracker domains when enabled.
+        let filter_all = HSTRING::from("*");
+        let _ = unsafe {
+            wv.AddWebResourceRequestedFilter(
+                PCWSTR(filter_all.as_ptr()),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            )
+        };
+        let adblock_req = adblock.clone();
+        let mut req_token = 0i64;
+        let _ = unsafe {
+            wv.add_WebResourceRequested(
+                &WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
+                    if !adblock_req.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let (Some(wv), Some(args)) = (sender, args) else {
+                        return Ok(());
+                    };
+                    let Ok(req) = args.Request() else { return Ok(()); };
+                    let mut uri = PWSTR::null();
+                    if req.Uri(&mut uri).is_ok() && !uri.is_null() {
+                        if let Ok(u) = uri.to_string() {
+                            if is_blocked_tracker_url(&u) {
+                                if let Ok(wv2) = windows::core::Interface::cast::<ICoreWebView2_2>(&wv) {
+                                    if let Ok(env) = wv2.Environment() {
+                                        let headers = HSTRING::from("Content-Type: text/plain");
+                                        let reason = HSTRING::from("Blocked");
+                                        if let Ok(resp) = env.CreateWebResourceResponse(
+                                            None,
+                                            204,
+                                            PCWSTR(reason.as_ptr()),
+                                            PCWSTR(headers.as_ptr()),
+                                        ) {
+                                            let _ = args.SetResponse(&resp);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut req_token,
+            )
+        };
+
+        // Suppress ad popups & open legitimate _blank links inside the same panel.
+        let adblock_popup = adblock;
+        let mut nw_token = 0i64;
+        let _ = unsafe {
+            wv.add_NewWindowRequested(
+                &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
+                    let Some(args) = args else { return Ok(()); };
+                    let mut uri = PWSTR::null();
+                    let url = if args.Uri(&mut uri).is_ok() && !uri.is_null() {
+                        uri.to_string().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let _ = args.SetHandled(true);
+                    if adblock_popup.load(Ordering::Relaxed) && is_blocked_tracker_url(&url) {
+                        return Ok(());
+                    }
+                    if let Some(wv) = sender {
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            let h = HSTRING::from(url);
+                            let _ = wv.Navigate(PCWSTR(h.as_ptr()));
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut nw_token,
+            )
         };
 
         // Track URL changes
@@ -665,6 +793,7 @@ mod imp {
     pub struct WebView2Host;
     impl WebView2Host {
         pub fn new(
+            _: Arc<AtomicBool>,
             _: Arc<AtomicBool>,
             _: Arc<Mutex<Option<String>>>,
             _: reqwest::Client,
