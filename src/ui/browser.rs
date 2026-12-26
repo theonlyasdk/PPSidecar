@@ -2,13 +2,19 @@ use crate::cache;
 use crate::state::{AppState, Route, SettingsTab};
 use crate::ui::components::{Paint, icon_glyph};
 use crate::ui::icons as ic;
-use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, SurfaceFit, Transition, Tx, col, el, row, text};
 use rune_kit::{
-    ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, Placement, TextInput, popover,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, Placement,
+    TextInput, popover,
 };
 
 pub const TOOLBAR_H: f32 = 42.0;
+pub const PROGRESS_BAR_H: f32 = 2.0;
 pub const BOOKMARKS_BAR_H: f32 = 28.0;
+
+fn gold_star() -> Color {
+    Color::srgba_u8(250, 204, 21, 255)
+}
 
 pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El {
     let k = p.k;
@@ -65,6 +71,27 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
 
         for (idx, (title, url, is_bm)) in url_suggestions.into_iter().enumerate() {
             let url_go = url.clone();
+            let ac_icon = if let Some(host) = crate::browser::favicon_domain(&url) {
+                if let Some(img) = s.bookmark_favicons.get(&host) {
+                    el().w(14.0)
+                        .h(14.0)
+                        .radius(3.0)
+                        .pixels_fit(img.pixels(), SurfaceFit::Fit)
+                        .a11y_hidden()
+                } else {
+                    icon_glyph(
+                        if is_bm { &ic::BOOKMARK_FILLED } else { &ic::HISTORY },
+                        13.0,
+                        k.c.icon_muted,
+                    )
+                }
+            } else {
+                icon_glyph(
+                    if is_bm { &ic::BOOKMARK_FILLED } else { &ic::HISTORY },
+                    13.0,
+                    k.c.icon_muted,
+                )
+            };
             list = list.child(
                 row()
                     .key(format!("br-ac-{idx}"))
@@ -86,11 +113,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                         s.open_url_in_browser(&url_go, tx);
                         s.sync_webview(s.route == Route::Browser);
                     })
-                    .child(icon_glyph(
-                        if is_bm { &ic::BOOKMARK } else { &ic::HISTORY },
-                        13.0,
-                        k.c.icon_muted,
-                    ))
+                    .child(ac_icon)
                     .child(
                         text(title)
                             .font(p.ui())
@@ -135,14 +158,23 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
     let br_menu = Menu::new("br-menu")
         .trigger(menu_trigger)
         .open(s.is_overlay_open("br-menu"))
-        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_close(|s: &mut AppState| s.close_overlay())
         .item(
             MenuItem::new("Reload page")
                 .key("br-m-reload")
                 .icon(&ic::ROTATE_CW)
                 .on_select(|s: &mut AppState| {
-                    s.open_overlay = None;
-                    s.webview.reload();
+                    s.close_overlay();
+                    s.reload_browser();
+                }),
+        )
+        .item(
+            MenuItem::new("Restart browser")
+                .key("br-m-restart")
+                .icon(&ic::REFRESH_CW)
+                .on_select(|s: &mut AppState| {
+                    s.close_overlay();
+                    s.restart_browser();
                 }),
         )
         .item(
@@ -150,7 +182,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                 .key("br-m-copy")
                 .icon(&ic::COPY)
                 .on_select(|s: &mut AppState| {
-                    s.open_overlay = None;
+                    s.close_overlay();
                     let url = s.browser_current_url.clone();
                     s.copy_to_clipboard(&url, "URL copied");
                 }),
@@ -160,7 +192,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                 .key("br-m-ext")
                 .icon(&ic::EXTERNAL_LINK)
                 .on_select(|s: &mut AppState| {
-                    s.open_overlay = None;
+                    s.close_overlay();
                     let url = s.browser_current_url.clone();
                     if let Err(e) = crate::platform::win32::open_external_url(&url) {
                         s.show_toast(e, true);
@@ -173,7 +205,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                 .key("br-m-bmbar")
                 .icon(&ic::BOOKMARK)
                 .on_select(|s: &mut AppState| {
-                    s.open_overlay = None;
+                    s.close_overlay();
                     s.toggle_bookmarks_bar();
                 }),
         )
@@ -182,7 +214,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                 .key("br-m-adblock")
                 .icon(&ic::SHIELD)
                 .on_select(|s: &mut AppState| {
-                    s.open_overlay = None;
+                    s.close_overlay();
                     s.set_browser_adblock(!s.config.browser_adblock);
                 }),
         )
@@ -200,7 +232,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                 .key("br-m-dl")
                 .icon(&ic::FOLDER)
                 .on_select(|s: &mut AppState| {
-                    s.open_overlay = None;
+                    s.close_overlay();
                     let dir = cache::resolve_downloads_dir(s.config.override_root_opt());
                     if let Err(e) = cache::open_folder_sync(&dir) {
                         s.show_toast(e, true);
@@ -235,7 +267,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
     let mut dl_menu = Menu::new("br-downloads")
         .trigger(dl_trigger)
         .open(s.is_overlay_open("br-downloads"))
-        .on_close(|s: &mut AppState| s.open_overlay = None);
+        .on_close(|s: &mut AppState| s.close_overlay());
 
     if s.browser_downloads.is_empty() {
         dl_menu = dl_menu.item(
@@ -252,7 +284,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                     .key(format!("br-dl-{idx}"))
                     .icon(&ic::DOWNLOAD)
                     .on_select(move |s: &mut AppState| {
-                        s.open_overlay = None;
+                        s.close_overlay();
                         s.reveal_item_file(&pth);
                     }),
             );
@@ -263,7 +295,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
             .key("br-dl-folder")
             .icon(&ic::FOLDER)
             .on_select(|s: &mut AppState| {
-                s.open_overlay = None;
+                s.close_overlay();
                 let dir = cache::resolve_downloads_dir(s.config.override_root_opt());
                 if let Err(e) = cache::open_folder_sync(&dir) {
                     s.show_toast(e, true);
@@ -307,12 +339,19 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                 .key("br-fwd"),
         )
         .child(
-            IconButton::new(&ic::ROTATE_CW)
-                .label("Reload")
-                .help("Reload page")
+            IconButton::new(if s.browser_loading { &ic::X } else { &ic::ROTATE_CW })
+                .label(if s.browser_loading { "Stop" } else { "Reload" })
+                .help(if s.browser_loading { "Stop loading" } else { "Reload page" })
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Large)
-                .on_press(|s: &mut AppState| s.webview.reload())
+                .on_press(|s: &mut AppState| {
+                    if s.browser_loading {
+                        s.webview.stop();
+                        s.browser_loading = false;
+                    } else {
+                        s.reload_browser();
+                    }
+                })
                 .build(k)
                 .key("br-reload"),
         )
@@ -327,65 +366,188 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                 .build(k)
                 .key("br-go"),
         )
-        .child(
-            IconButton::new(&ic::STAR)
-                .label("Bookmark")
+        .child({
+            let norm = crate::browser::normalize_url(&s.browser_url.text);
+            let is_bm = s.config.bookmarks.iter().any(|b| b.url == norm);
+            row()
+                .key("br-bookmark")
+                .role("button")
+                .label(if is_bm { "Remove bookmark" } else { "Bookmark" })
                 .help("Bookmark / unbookmark current site")
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Large)
-                .pressed({
-                    let norm = crate::browser::normalize_url(&s.browser_url.text);
-                    s.config.bookmarks.iter().any(|b| b.url == norm)
-                })
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w(28.0)
+                .h(28.0)
+                .center()
+                .radius(k.radius.sm)
+                .hover(k.c.hover)
+                .press(k.c.pressed)
                 .on_press(|s: &mut AppState| s.toggle_current_bookmark())
-                .build(k)
-                .key("br-bookmark"),
-        )
+                .child(icon_glyph(
+                    if is_bm { &ic::STAR_FILLED } else { &ic::STAR },
+                    15.0,
+                    if is_bm { gold_star() } else { k.c.icon_muted },
+                ))
+        })
         .child(br_downloads)
         .child(br_menu);
 
     // Track exact laid-out viewport bounds and push straight into WebView2 on every resize/move.
-    let viewport_placeholder = col()
-        .key("browser-viewport")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .center()
-        .gap(8.0)
-        .fill(k.c.surface_base)
-        .on_layout_tx(|s: &mut AppState, [x, y, w, h], tx| {
-            let scale = tx.scale();
-            let l = (x * scale).round() as i32;
-            let t = (y * scale).round() as i32;
-            let r = ((x + w) * scale).round() as i32;
-            let b = ((y + h) * scale).round() as i32;
-            let bounds = (l, t, r.max(l + 1), b.max(t + 1));
-            s.browser_rect_px.set(bounds);
-            let vis = s.webview_should_be_visible();
-            s.webview.set_bounds_and_visible(bounds, vis);
-            tx.live_only();
-        })
-        .child(icon_glyph(
-            &ic::GLOBE,
-            22.0,
-            if s.browser_error.is_some() {
-                k.c.danger.icon
-            } else {
-                k.c.icon_muted
-            },
-        ))
-        .child(
-            text(if let Some(err) = &s.browser_error {
-                err.as_str()
-            } else {
-                "Embedded browser"
+    let viewport_placeholder = if let Some(err) = &s.browser_error {
+        let is_offline = err.title.to_ascii_lowercase().contains("offline")
+            || err.title.to_ascii_lowercase().contains("address");
+        let ext_url = err
+            .url
+            .clone()
+            .unwrap_or_else(|| s.browser_current_url.clone());
+        let fatal = err.fatal;
+        let card = col()
+            .key("browser-error-card")
+            .w_full()
+            .max_w(340.0)
+            .padding(22.0)
+            .gap(12.0)
+            .center()
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01)
+            .border(p.hair, k.c.border_base)
+            .transition(Transition::scale(0.95).combined(Transition::opacity()))
+            .child(
+                el().w(44.0)
+                    .h(44.0)
+                    .radius(22.0)
+                    .fill(k.c.layer_02)
+                    .center()
+                    .child(icon_glyph(
+                        if is_offline { &ic::WIFI_OFF } else { &ic::ALERT_TRIANGLE },
+                        22.0,
+                        k.c.warning.icon,
+                    )),
+            )
+            .child(text(err.title.clone()).font(p.heading()).color(k.c.text_base))
+            .child(
+                text(err.detail.clone())
+                    .font(p.caption())
+                    .color(k.c.text_muted)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .pt(4.0)
+                    .center()
+                    .child(
+                        Button::new(if fatal { "Restart" } else { "Retry" })
+                            .variant(ButtonVariant::Contrast)
+                            .icon(if fatal { &ic::REFRESH_CW } else { &ic::ROTATE_CW })
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut AppState| {
+                                if fatal {
+                                    s.restart_browser();
+                                } else {
+                                    s.reload_browser();
+                                }
+                            })
+                            .build(k)
+                            .key("br-err-retry"),
+                    )
+                    .child(
+                        Button::new("Home")
+                            .variant(ButtonVariant::Neutral)
+                            .icon(&ic::HOME)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| {
+                                s.browser_url =
+                                    rune::TextEdit::new("https://www.google.com/imghp");
+                                s.navigate_browser();
+                            })
+                            .build(k)
+                            .key("br-err-home"),
+                    )
+                    .child(
+                        IconButton::new(&ic::EXTERNAL_LINK)
+                            .label("Open externally")
+                            .help("Open in default browser")
+                            .variant(IconButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut AppState| {
+                                if let Err(e) = crate::platform::win32::open_external_url(&ext_url) {
+                                    s.show_toast(e, true);
+                                }
+                            })
+                            .build(k)
+                            .key("br-err-external"),
+                    ),
+            );
+
+        col()
+            .key("browser-viewport")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(20.0)
+            .center()
+            .fill(k.c.surface_base)
+            .on_layout_tx(|s: &mut AppState, [x, y, w, h], tx| {
+                let scale = tx.scale();
+                let l = (x * scale).round() as i32;
+                let t = (y * scale).round() as i32;
+                let r = ((x + w) * scale).round() as i32;
+                let b = ((y + h) * scale).round() as i32;
+                let bounds = (l, t, r.max(l + 1), b.max(t + 1));
+                s.browser_rect_px.set(bounds);
+                s.webview.set_bounds_and_visible(bounds, false);
+                tx.live_only();
             })
-            .font(p.caption())
-            .color(if s.browser_error.is_some() {
-                k.c.danger.fg
-            } else {
-                k.c.text_muted
-            }),
+            .child(card)
+    } else {
+        col()
+            .key("browser-viewport")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .center()
+            .gap(8.0)
+            .fill(k.c.surface_base)
+            .on_layout_tx(|s: &mut AppState, [x, y, w, h], tx| {
+                let scale = tx.scale();
+                let l = (x * scale).round() as i32;
+                let t = (y * scale).round() as i32;
+                let r = ((x + w) * scale).round() as i32;
+                let b = ((y + h) * scale).round() as i32;
+                let bounds = (l, t, r.max(l + 1), b.max(t + 1));
+                s.browser_rect_px.set(bounds);
+                let vis = s.webview_should_be_visible();
+                s.webview.set_bounds_and_visible(bounds, vis);
+                tx.live_only();
+            })
+            .child(icon_glyph(&ic::GLOBE, 22.0, k.c.icon_muted))
+            .child(text("Browser").font(p.caption()).color(k.c.text_muted))
+    };
+
+    // Always reserve a tiny 2px determinate loading track so content never shifts vertically.
+    let prog_alpha = s.browser_progress_alpha.clamp(0.0, 1.0);
+    let prog_w = (avail_w * s.browser_progress_display.clamp(0.0, 1.0)).clamp(0.0, avail_w);
+    let loading_bar = el()
+        .key("browser-loading-bar")
+        .w_full()
+        .h(PROGRESS_BAR_H)
+        .fill(k.c.bg_base)
+        .clip_x()
+        .child(
+            el().w_full()
+                .h(PROGRESS_BAR_H)
+                .fill(k.c.layer_02)
+                .opacity(prog_alpha * 0.65)
+                .child(
+                    el().w(prog_w)
+                        .h(PROGRESS_BAR_H)
+                        .radius(1.0)
+                        .fill(k.c.border_focus)
+                        .opacity(prog_alpha)
+                        .a11y_hidden(),
+                )
+                .a11y_hidden(),
         );
 
     let bookmarks_bar = (s.config.show_bookmarks_bar && !s.config.bookmarks.is_empty()).then(|| {
@@ -408,6 +570,19 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
             });
         for (idx, bm) in s.config.bookmarks.iter().enumerate() {
             let url = bm.url.clone();
+            let bm_icon = if let Some(host) = crate::browser::favicon_domain(&bm.url) {
+                if let Some(img) = s.bookmark_favicons.get(&host) {
+                    el().w(13.0)
+                        .h(13.0)
+                        .radius(2.5)
+                        .pixels_fit(img.pixels(), SurfaceFit::Fit)
+                        .a11y_hidden()
+                } else {
+                    icon_glyph(&ic::GLOBE, 11.0, k.c.icon_muted)
+                }
+            } else {
+                icon_glyph(&ic::GLOBE, 11.0, k.c.icon_muted)
+            };
             bar = bar.child(
                 row()
                     .key(format!("bm-chip-{idx}"))
@@ -418,7 +593,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                     .cursor(Cursor::Pointer)
                     .h(20.0)
                     .px(7.0)
-                    .gap(4.0)
+                    .gap(5.0)
                     .center_y()
                     .radius(k.radius.sm)
                     .hover(k.c.hover)
@@ -428,7 +603,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                         s.bm_ctx_menu = Some((Some(idx), pt));
                         s.sync_webview(false);
                     })
-                    .child(icon_glyph(&ic::BOOKMARK, 11.0, k.c.icon_muted))
+                    .child(bm_icon)
                     .child(
                         text(bm.title.clone())
                             .font(p.micro())
@@ -508,6 +683,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
         .grow(1.0)
         .min_h(0.0)
         .child(toolbar)
+        .child(loading_bar)
         .children(bookmarks_bar)
         .child(viewport_placeholder)
 }

@@ -17,6 +17,12 @@ fn tab_icon(tab: PinnedTab) -> &'static Icon {
         PinnedTab::Media => &ic::LAYOUT_GRID,
         PinnedTab::Notes => &ic::NOTEBOOK_PEN,
         PinnedTab::Browser => &ic::GLOBE,
+        PinnedTab::Fonts => &ic::TYPE,
+        PinnedTab::RemoveBg => &ic::SCISSORS,
+        PinnedTab::VideoConvert => &ic::ARROW_LEFT_RIGHT,
+        PinnedTab::Sfx => &ic::VOLUME_2,
+        PinnedTab::Music => &ic::MUSIC,
+        PinnedTab::Video => &ic::VIDEO,
         PinnedTab::Settings => &ic::SETTINGS,
     }
 }
@@ -27,6 +33,12 @@ fn tab_route(tab: PinnedTab) -> Route {
         PinnedTab::Media => Route::Media,
         PinnedTab::Notes => Route::Notes,
         PinnedTab::Browser => Route::Browser,
+        PinnedTab::Fonts => Route::Fonts,
+        PinnedTab::RemoveBg => Route::RemoveBg,
+        PinnedTab::VideoConvert => Route::VideoConvert,
+        PinnedTab::Sfx => Route::Sfx,
+        PinnedTab::Music => Route::Music,
+        PinnedTab::Video => Route::Video,
         PinnedTab::Settings => Route::Settings(SettingsTab::General),
     }
 }
@@ -37,6 +49,12 @@ fn tab_tooltip(tab: PinnedTab) -> &'static str {
         PinnedTab::Media => "Search images and GIFs (right-click to customize)",
         PinnedTab::Notes => "Open Notepad (right-click to customize)",
         PinnedTab::Browser => "Open web browser (right-click to customize)",
+        PinnedTab::Fonts => "Google Fonts Downloader (right-click to customize)",
+        PinnedTab::RemoveBg => "Remove BG (right-click to customize)",
+        PinnedTab::VideoConvert => "Video Converter (right-click to customize)",
+        PinnedTab::Sfx => "Myinstants SFX Grabber (right-click to customize)",
+        PinnedTab::Music => "Music Grabber (right-click to customize)",
+        PinnedTab::Video => "Video Grabber (right-click to customize)",
         PinnedTab::Settings => "Open preferences (right-click to customize)",
     }
 }
@@ -306,6 +324,38 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
                     |s, tx| s.navigate(Route::Browser, tx),
                 ));
         }
+        Route::Fonts | Route::RemoveBg | Route::VideoConvert | Route::Sfx | Route::Music | Route::Video => {
+            let (ckey, clabel) = match s.route {
+                Route::Fonts => ("crumb-fonts", "Fonts"),
+                Route::RemoveBg => ("crumb-removebg", "Remove BG"),
+                Route::Sfx => ("crumb-sfx", "SFX"),
+                Route::Music => ("crumb-music", "Music"),
+                Route::Video => ("crumb-video", "Video"),
+                _ => ("crumb-convert", "Convert"),
+            };
+            breadcrumb = breadcrumb
+                .child(
+                    row()
+                        .key("crumb-root")
+                        .role("button")
+                        .label("PPSidecar")
+                        .help("Go to Home")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .h(22.0)
+                        .px(4.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .hover(k.c.hover)
+                        .press(k.c.pressed)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Home, tx))
+                        .child(icon_glyph(&ic::PPSIDECAR_LOGO, 14.0, k.c.text_base))
+                        .child(text("PPSidecar").font(p.ui()).color(k.c.text_muted).a11y_hidden()),
+                )
+                .child(crumb_sep(p))
+                .child(crumb_link(p, ckey, clabel, clabel, true, |_, _| {}));
+        }
         Route::Settings(tab) => {
             breadcrumb = breadcrumb
                 .child(
@@ -339,16 +389,23 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
         }
     }
 
-    let pin_btn = IconButton::new(if s.config.always_on_top { &ic::PIN } else { &ic::PIN_OFF })
+    let pin_btn = row()
+        .key("win-pin")
+        .role("button")
         .label(if s.config.always_on_top { "Unpin window" } else { "Pin window" })
         .help(if s.config.always_on_top {
             "Disable always on top"
         } else {
             "Keep window always on top"
         })
-        .variant(IconButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
-        .pressed(s.config.always_on_top)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w(28.0)
+        .h(28.0)
+        .center()
+        .radius(k.radius.sm)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
         .on_press(|s: &mut AppState| {
             let next = !s.config.always_on_top;
             s.set_pinned(next);
@@ -361,8 +418,11 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
                 false,
             );
         })
-        .build(k)
-        .key("win-pin");
+        .child(icon_glyph(
+            if s.config.always_on_top { &ic::PIN_FILLED } else { &ic::PIN_OFF },
+            15.0,
+            if s.config.always_on_top { k.c.text_base } else { k.c.icon_muted },
+        ));
 
     let mut right_actions = row().center_y().gap(2.0);
     // Only show dock controls when a supported editing host is actively open.
@@ -450,6 +510,9 @@ pub fn navbar(s: &AppState, p: Paint) -> El {
         .px(10.0)
         .gap(2.0)
         .center_y()
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .scroll_edge_fade(12.0)
         .fill(k.c.bg_base)
         .border_sides([0.0, 0.0, p.hair, 0.0], k.c.border_muted)
         .on_secondary_press(|s: &mut AppState, pt, _| {
@@ -818,7 +881,10 @@ pub fn pin_context_menu(s: &AppState, p: Paint, overlays: &mut Vec<El>) {
     };
     let mut menu = rune_kit::context_menu("pin-ctx-menu", el().key("pin-ctx-anchor"), Some(pt))
         .label("Favourites bar")
-        .on_close(|s: &mut AppState| s.pin_ctx_menu = None);
+        .on_close(|s: &mut AppState| {
+            s.pin_ctx_menu = None;
+            s.sync_webview(s.route == Route::Browser);
+        });
 
     if let Some(target) = target_opt {
         let pinned = s.config.is_tab_pinned(target);
@@ -836,6 +902,7 @@ pub fn pin_context_menu(s: &AppState, p: Paint, overlays: &mut Vec<El>) {
                     .on_select(move |s: &mut AppState| {
                         s.set_pinned_tab(target, !pinned);
                         s.pin_ctx_menu = None;
+                        s.sync_webview(s.route == Route::Browser);
                     }),
             )
             .separator();
@@ -844,7 +911,7 @@ pub fn pin_context_menu(s: &AppState, p: Paint, overlays: &mut Vec<El>) {
     for tab in PinnedTab::ALL {
         let is_pinned = s.config.is_tab_pinned(tab);
         let ic_ref = if is_pinned {
-            &ic::CHECK_CIRCLE_2
+            &ic::CHECK_CIRCLE_FILLED
         } else {
             &ic::PLUS
         };
@@ -854,7 +921,7 @@ pub fn pin_context_menu(s: &AppState, p: Paint, overlays: &mut Vec<El>) {
                 .icon(ic_ref)
                 .on_select(move |s: &mut AppState| {
                     s.toggle_pinned_tab(tab);
-                    s.pin_ctx_menu = None;
+                    // Keep the right-click menu open so multiple tabs can be toggled in one go.
                 }),
         );
     }
@@ -939,10 +1006,19 @@ pub fn toast_overlay(s: &AppState, p: Paint) -> Option<El> {
     } else {
         (&ic::CHECK_CIRCLE_2, k.c.success.icon)
     };
-    // 800ms cubic ease-out slide-up & fade-in animation.
-    let t = (shown_at.elapsed().as_secs_f32() / 0.8).clamp(0.0, 1.0);
-    let ease = 1.0 - (1.0 - t).powi(3);
-    let y_offset = (1.0 - ease) * 18.0;
+    let elapsed = shown_at.elapsed().as_secs_f32();
+    // 420ms cubic ease-out slide-up & fade-in; 320ms cubic ease-in fade-out & slide-down.
+    let (alpha, y_offset) = if elapsed < 0.42 {
+        let t = (elapsed / 0.42).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(3);
+        (ease, (1.0 - ease) * 16.0)
+    } else if elapsed >= 2.68 {
+        let t = ((elapsed - 2.68) / 0.32).clamp(0.0, 1.0);
+        let ease = t * t * t;
+        ((1.0 - ease).max(0.0), ease * 10.0)
+    } else {
+        (1.0, 0.0)
+    };
     let bottom_px = 14.0 - y_offset;
     Some(
         row()
@@ -955,7 +1031,7 @@ pub fn toast_overlay(s: &AppState, p: Paint) -> Option<El> {
             .radius(k.radius.md)
             .fill(k.c.layer_02)
             .border(p.hair, k.c.border_base)
-            .opacity(ease)
+            .opacity(alpha)
             .child(icon_glyph(ic_ref, 14.0, ic_col))
             .child(text(msg.clone()).font(p.caption()).color(k.c.text_base)),
     )

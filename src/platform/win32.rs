@@ -471,6 +471,48 @@ mod imp {
         }
     }
 
+    pub fn paste_text_from_clipboard() -> Option<String> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn OpenClipboard(hwnd: *mut c_void) -> i32;
+            fn CloseClipboard() -> i32;
+            fn GetClipboardData(format: u32) -> *mut c_void;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+            fn GlobalUnlock(mem: *mut c_void) -> i32;
+            fn GlobalSize(mem: *mut c_void) -> usize;
+        }
+        const CF_UNICODETEXT: u32 = 13;
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let hmem = GetClipboardData(CF_UNICODETEXT);
+            let out = if !hmem.is_null() {
+                let bytes = GlobalSize(hmem);
+                let ptr = GlobalLock(hmem) as *const u16;
+                let text = if !ptr.is_null() && bytes >= 2 {
+                    let max_u16 = (bytes / 2).min(64 * 1024);
+                    let slice = std::slice::from_raw_parts(ptr, max_u16);
+                    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                    Some(OsString::from_wide(&slice[..end]).to_string_lossy().to_string())
+                } else {
+                    None
+                };
+                if !ptr.is_null() {
+                    GlobalUnlock(hmem);
+                }
+                text
+            } else {
+                None
+            };
+            CloseClipboard();
+            out
+        }
+    }
+
     struct SearchSelf {
         pid: u32,
         hwnd: *mut c_void,
@@ -943,6 +985,463 @@ mod imp {
         }
         Some(std::path::PathBuf::from(OsString::from_wide(&file_buf[..end])))
     }
+
+    pub fn pick_image_file(owner_hwnd: Option<*mut c_void>) -> Option<std::path::PathBuf> {
+        const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+        let mut file_buf = vec![0u16; 1024];
+        let mut filter: Vec<u16> =
+            "Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All Files (*.*)\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+        let title = to_wide_null("Select image");
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: owner_hwnd.unwrap_or(std::ptr::null_mut()),
+            h_instance: std::ptr::null_mut(),
+            lpstr_filter: filter.as_mut_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: std::ptr::null(),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null_mut(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+            return None;
+        }
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        if end == 0 {
+            return None;
+        }
+        Some(std::path::PathBuf::from(OsString::from_wide(&file_buf[..end])))
+    }
+
+    pub fn pick_video_files(owner_hwnd: Option<*mut c_void>) -> Vec<std::path::PathBuf> {
+        const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+        const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+        const OFN_EXPLORER: u32 = 0x0008_0000;
+
+        let mut file_buf = vec![0u16; 16384];
+        let mut filter: Vec<u16> =
+            "Video & Audio (*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.wmv;*.flv;*.gif;*.mp3;*.wav)\0*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.wmv;*.flv;*.gif;*.mp3;*.wav\0All Files (*.*)\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+        let title = to_wide_null("Select media");
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: owner_hwnd.unwrap_or(std::ptr::null_mut()),
+            h_instance: std::ptr::null_mut(),
+            lpstr_filter: filter.as_mut_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_FILEMUSTEXIST
+                | OFN_PATHMUSTEXIST
+                | OFN_NOCHANGEDIR
+                | OFN_ALLOWMULTISELECT
+                | OFN_EXPLORER,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: std::ptr::null(),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null_mut(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+            return Vec::new();
+        }
+        // Parse single or null-separated multi-select buffer.
+        let mut parts: Vec<String> = Vec::new();
+        let mut start = 0usize;
+        while start < file_buf.len() {
+            if file_buf[start] == 0 {
+                break;
+            }
+            let end = file_buf[start..]
+                .iter()
+                .position(|&c| c == 0)
+                .map(|o| start + o)
+                .unwrap_or(file_buf.len());
+            parts.push(OsString::from_wide(&file_buf[start..end]).to_string_lossy().to_string());
+            start = end + 1;
+        }
+        if parts.is_empty() {
+            Vec::new()
+        } else if parts.len() == 1 {
+            vec![std::path::PathBuf::from(&parts[0])]
+        } else {
+            let dir = std::path::PathBuf::from(&parts[0]);
+            parts[1..].iter().map(|f| dir.join(f)).collect()
+        }
+    }
+
+    pub fn install_user_font(src: &std::path::Path, display_name: &str) -> Result<(), String> {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| "LOCALAPPDATA unavailable".to_string())?;
+        let fonts_dir = std::path::PathBuf::from(local)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Fonts");
+        std::fs::create_dir_all(&fonts_dir).map_err(|e| e.to_string())?;
+        let file_name = src
+            .file_name()
+            .ok_or_else(|| "Invalid font filename".to_string())?;
+        let dst = fonts_dir.join(file_name);
+        std::fs::copy(src, &dst).map_err(|e| e.to_string())?;
+
+        const REG_OPTION_NON_VOLATILE: u32 = 0;
+        extern "system" {
+            #[link_name = "RegCreateKeyExW"]
+            fn reg_create_key_ex_w(
+                hkey: *mut c_void,
+                sub_key: *const u16,
+                reserved: u32,
+                class: *const u16,
+                options: u32,
+                sam_desired: u32,
+                security_attrs: *mut c_void,
+                phk_result: *mut *mut c_void,
+                disposition: *mut u32,
+            ) -> i32;
+            fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn AddFontResourceW(name: *const u16) -> i32;
+        }
+
+        let sub = to_wide_null("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts");
+        let val_name = to_wide_null(display_name);
+        let dst_wide = to_wide_null(&dst.to_string_lossy());
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let st = reg_create_key_ex_w(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null_mut(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            );
+            if st != ERROR_SUCCESS {
+                return Err(format!("Registry error ({st})"));
+            }
+            let st2 = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                dst_wide.as_ptr() as *const u8,
+                (dst_wide.len() * 2) as u32,
+            );
+            RegCloseKey(hkey);
+            if st2 != ERROR_SUCCESS {
+                return Err(format!("Font register error ({st2})"));
+            }
+            let _ = AddFontResourceW(dst_wide.as_ptr());
+            const HWND_BROADCAST: *mut c_void = 0xffffisize as *mut c_void;
+            const WM_FONTCHANGE: u32 = 0x001D;
+            let _ = PostMessageW(HWND_BROADCAST, WM_FONTCHANGE, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// Rasterizes a text sample in an in-memory TTF/OTF font using Windows GDI grayscale
+    /// antialiasing (`ANTIALIASED_QUALITY`), returning crisp white-on-transparent straight RGBA
+    /// PNG bytes along with the pixel `(width, height)`. Never touches system font tables.
+    pub fn render_font_preview_png(
+        font_bytes: &[u8],
+        family_name: &str,
+        sample_text: &str,
+        font_px: i32,
+        weight: u16,
+        italic: bool,
+    ) -> Result<(Vec<u8>, u32, u32), String> {
+        #[repr(C)]
+        struct BitmapInfoHeader {
+            bi_size: u32,
+            bi_width: i32,
+            bi_height: i32,
+            bi_planes: u16,
+            bi_bit_count: u16,
+            bi_compression: u32,
+            bi_size_image: u32,
+            bi_x_pels_per_meter: i32,
+            bi_y_pels_per_meter: i32,
+            bi_clr_used: u32,
+            bi_clr_important: u32,
+        }
+        #[repr(C)]
+        struct BitmapInfo {
+            bmi_header: BitmapInfoHeader,
+            bmi_colors: [u32; 1],
+        }
+        #[repr(C)]
+        struct GdiSize {
+            cx: i32,
+            cy: i32,
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn AddFontMemResourceEx(
+                pb_font: *const c_void,
+                cb_font: u32,
+                pdv: *mut c_void,
+                pc_fonts: *mut u32,
+            ) -> *mut c_void;
+            fn RemoveFontMemResourceEx(h: *mut c_void) -> i32;
+            fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+            fn DeleteDC(hdc: *mut c_void) -> i32;
+            fn CreateDIBSection(
+                hdc: *mut c_void,
+                pbmi: *const BitmapInfo,
+                usage: u32,
+                ppv_bits: *mut *mut c_void,
+                hsection: *mut c_void,
+                offset: u32,
+            ) -> *mut c_void;
+            fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+            fn DeleteObject(ho: *mut c_void) -> i32;
+            fn CreateFontW(
+                c_height: i32,
+                c_width: i32,
+                c_escapement: i32,
+                c_orientation: i32,
+                c_weight: i32,
+                b_italic: u32,
+                b_underline: u32,
+                b_strike_out: u32,
+                i_char_set: u32,
+                i_out_precision: u32,
+                i_clip_precision: u32,
+                i_quality: u32,
+                i_pitch_and_family: u32,
+                psz_face_name: *const u16,
+            ) -> *mut c_void;
+            fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+            fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+            fn GetTextExtentPoint32W(
+                hdc: *mut c_void,
+                lp_string: *const u16,
+                c: i32,
+                psizl: *mut GdiSize,
+            ) -> i32;
+            fn ExtTextOutW(
+                hdc: *mut c_void,
+                x: i32,
+                y: i32,
+                options: u32,
+                lprect: *const c_void,
+                lp_string: *const u16,
+                c: u32,
+                lp_dx: *const i32,
+            ) -> i32;
+        }
+
+        if font_bytes.is_empty() || sample_text.is_empty() {
+            return Err("Empty font or text".into());
+        }
+        let px = font_px.clamp(12, 160);
+        let text_w: Vec<u16> = sample_text.encode_utf16().collect();
+        let face_w = to_wide_null(family_name);
+
+        unsafe {
+            let mut count: u32 = 0;
+            let mem_handle = AddFontMemResourceEx(
+                font_bytes.as_ptr() as *const c_void,
+                font_bytes.len() as u32,
+                std::ptr::null_mut(),
+                &mut count,
+            );
+            if mem_handle.is_null() {
+                return Err("Failed to load font preview".into());
+            }
+
+            let hdc = CreateCompatibleDC(std::ptr::null_mut());
+            if hdc.is_null() {
+                let _ = RemoveFontMemResourceEx(mem_handle);
+                return Err("Failed to create DC".into());
+            }
+
+            const ANTIALIASED_QUALITY: u32 = 4;
+            const TRANSPARENT: i32 = 1;
+            const DEFAULT_CHARSET: u32 = 1;
+            const OUT_TT_ONLY_PRECIS: u32 = 7;
+
+            let hfont = CreateFontW(
+                -px,
+                0,
+                0,
+                0,
+                weight as i32,
+                u32::from(italic),
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_TT_ONLY_PRECIS,
+                0,
+                ANTIALIASED_QUALITY,
+                0,
+                face_w.as_ptr(),
+            );
+            if hfont.is_null() {
+                let _ = DeleteDC(hdc);
+                let _ = RemoveFontMemResourceEx(mem_handle);
+                return Err("Failed to create font".into());
+            }
+            let old_font = SelectObject(hdc, hfont);
+
+            let mut sz = GdiSize { cx: 0, cy: 0 };
+            let _ = GetTextExtentPoint32W(hdc, text_w.as_ptr(), text_w.len() as i32, &mut sz);
+            let pad_x = (px / 3).max(12);
+            let pad_y = (px / 2).max(16);
+            let w = (sz.cx + pad_x * 2).clamp(32, 1600) as usize;
+            let h = (sz.cy.max(px) + pad_y * 2).clamp(24, 360) as usize;
+
+            let bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: w as i32,
+                    bi_height: -(h as i32), // top-down DIB
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0, // BI_RGB
+                    bi_size_image: (w * h * 4) as u32,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+
+            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(
+                hdc,
+                &bmi,
+                0, // DIB_RGB_COLORS
+                &mut bits_ptr,
+                std::ptr::null_mut(),
+                0,
+            );
+            if hbmp.is_null() || bits_ptr.is_null() {
+                SelectObject(hdc, old_font);
+                let _ = DeleteObject(hfont);
+                let _ = DeleteDC(hdc);
+                let _ = RemoveFontMemResourceEx(mem_handle);
+                return Err("Failed to allocate bitmap".into());
+            }
+
+            let old_bmp = SelectObject(hdc, hbmp);
+            let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, w * h * 4);
+            pixels.fill(0);
+
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let _ = SetTextColor(hdc, 0x00FF_FFFF); // white
+            let _ = ExtTextOutW(
+                hdc,
+                pad_x,
+                pad_y,
+                0,
+                std::ptr::null(),
+                text_w.as_ptr(),
+                text_w.len() as u32,
+                std::ptr::null(),
+            );
+
+            // Compute tight bounding box of inked pixels.
+            let mut min_x = w;
+            let mut max_x = 0usize;
+            let mut min_y = h;
+            let mut max_y = 0usize;
+            for y in 0..h {
+                let row_off = y * w * 4;
+                for x in 0..w {
+                    let i = row_off + x * 4;
+                    let cov = pixels[i].max(pixels[i + 1]).max(pixels[i + 2]);
+                    if cov > 2 {
+                        if x < min_x { min_x = x; }
+                        if x > max_x { max_x = x; }
+                        if y < min_y { min_y = y; }
+                        if y > max_y { max_y = y; }
+                    }
+                }
+            }
+
+            let res = if min_x > max_x || min_y > max_y {
+                Err("Empty font render".into())
+            } else {
+                let m_x = 2usize;
+                let m_y = 2usize;
+                let cx0 = min_x.saturating_sub(m_x);
+                let cx1 = (max_x + 1 + m_x).min(w);
+                let cy0 = min_y.saturating_sub(m_y);
+                let cy1 = (max_y + 1 + m_y).min(h);
+                let out_w = (cx1 - cx0) as u32;
+                let out_h = (cy1 - cy0) as u32;
+
+                let mut rgba = Vec::with_capacity((out_w * out_h * 4) as usize);
+                for y in cy0..cy1 {
+                    let row_off = y * w * 4;
+                    for x in cx0..cx1 {
+                        let i = row_off + x * 4;
+                        let cov = pixels[i].max(pixels[i + 1]).max(pixels[i + 2]);
+                        rgba.push(255);
+                        rgba.push(255);
+                        rgba.push(255);
+                        rgba.push(cov);
+                    }
+                }
+
+                let mut png_bytes = Vec::new();
+                let mut enc = png::Encoder::new(&mut png_bytes, out_w, out_h);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                match enc.write_header().and_then(|mut wr| wr.write_image_data(&rgba)) {
+                    Ok(()) => Ok((png_bytes, out_w, out_h)),
+                    Err(e) => Err(format!("PNG encode error: {e}")),
+                }
+            };
+
+            SelectObject(hdc, old_bmp);
+            SelectObject(hdc, old_font);
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteObject(hfont);
+            let _ = DeleteDC(hdc);
+            let _ = RemoveFontMemResourceEx(mem_handle);
+            res
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -976,6 +1475,7 @@ mod imp {
     pub fn find_premiere_window() -> Option<*mut c_void> { None }
     pub fn is_any_host_installed() -> bool { false }
     pub fn copy_text_to_clipboard(_: &str) -> Result<(), String> { Ok(()) }
+    pub fn paste_text_from_clipboard() -> Option<String> { None }
     pub fn find_self_window() -> Option<*mut c_void> { None }
     pub fn get_run_at_startup() -> bool { false }
     pub fn set_window_icon_from_ico(_: *mut c_void, _: &[u8]) {}
@@ -987,6 +1487,21 @@ mod imp {
     pub fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> { Some(SingleInstanceGuard) }
     pub fn focus_existing_instance() {}
     pub fn pick_cookies_txt_file(_: Option<*mut c_void>) -> Option<std::path::PathBuf> { None }
+    pub fn pick_image_file(_: Option<*mut c_void>) -> Option<std::path::PathBuf> { None }
+    pub fn pick_video_files(_: Option<*mut c_void>) -> Vec<std::path::PathBuf> { Vec::new() }
+    pub fn install_user_font(_: &std::path::Path, _: &str) -> Result<(), String> {
+        Err("Windows only".into())
+    }
+    pub fn render_font_preview_png(
+        _: &[u8],
+        _: &str,
+        _: &str,
+        _: i32,
+        _: u16,
+        _: bool,
+    ) -> Result<(Vec<u8>, u32, u32), String> {
+        Err("Windows only".into())
+    }
 }
 
 pub use imp::*;

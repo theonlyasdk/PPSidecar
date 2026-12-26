@@ -1,6 +1,7 @@
 use crate::cache;
 use crate::config::{PinnedTab, SearchMode};
 use crate::state::{AppState, Route, SettingsTab};
+use crate::tools::ytdlp::{self, MediaLinkKind, YtAudioFormat, YtMode, YtVideoContainer, YtVideoQuality};
 use crate::ui::components::{Paint, icon_glyph};
 use crate::ui::icons as ic;
 use rune::{Cursor, El, Icon, ScrollSpec, Tx, col, el, row, text};
@@ -11,16 +12,24 @@ use rune_kit::{
 
 pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El {
     let k = p.k;
+    let detected_link = ytdlp::detect_media_link_kind(&s.home_query.text);
 
     let search_input = TextInput::new(&s.home_query)
         .width(None)
-        .height(40.0)
-        .text_style(p.heading())
-        .leading_icon(&ic::SEARCH)
-        .leading_icon_size(16.0)
-        .placeholder(match s.search_mode {
-            SearchMode::Gifs => "Search animated GIFs, reactions…",
-            _ => "Search images, overlays, textures…",
+        .height(36.0)
+        .leading_icon(match detected_link {
+            Some(MediaLinkKind::YouTubeMusic) => &ic::MUSIC,
+            Some(MediaLinkKind::YouTube) => &ic::LINK,
+            None => &ic::SEARCH,
+        })
+        .leading_icon_size(14.0)
+        .placeholder(match detected_link {
+            Some(MediaLinkKind::YouTubeMusic) => "YouTube Music link detected",
+            Some(MediaLinkKind::YouTube) => "YouTube link detected",
+            None => match s.search_mode {
+                SearchMode::Gifs => "Search animated GIFs, reactions…",
+                _ => "Search images, overlays, or paste a YouTube link…",
+            },
         })
         .on_edit(|s: &mut AppState| &mut s.home_query)
         .on_focus_change(|s: &mut AppState, focused, _| {
@@ -35,12 +44,17 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
         .build(k)
         .key("home-search-input");
 
-    let search_anchor = el()
+    let morph_spacer = (s.search_morph_cur_w > 0.5 && s.search_morph_t() < 0.999)
+        .then(|| el().w(s.search_morph_cur_w).h(36.0).a11y_hidden());
+    let search_anchor = row()
         .key("home-search-anchor")
         .w_full()
-        .child(search_input);
+        .gap(0.0)
+        .center_y()
+        .child(el().grow(1.0).min_w(0.0).child(search_input))
+        .children(morph_spacer);
 
-    let suggestions = if s.home_search_focused {
+    let suggestions = if s.home_search_focused && detected_link.is_none() {
         s.recent_suggestions(&s.home_query.text)
     } else {
         Vec::new()
@@ -193,14 +207,90 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                 .build(k),
         );
 
-    let submit_btn = IconButton::new(&ic::ARROW_UP)
-        .label("Search")
-        .help("Search media")
-        .variant(IconButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
-        .on_press(|s: &mut AppState, tx: &mut Tx| s.submit_home_search(tx))
-        .build(k)
-        .key("home-search-go");
+    let left_controls = match detected_link {
+        Some(kind) => {
+            let effective_mode = if kind == MediaLinkKind::YouTubeMusic {
+                YtMode::Audio
+            } else {
+                s.yt_mode
+            };
+            let mut controls = row().key("home-yt-controls").gap(4.0).center_y().scroll_x();
+            if kind == MediaLinkKind::YouTube {
+                controls = controls
+                    .child(home_opt_btn(
+                        p,
+                        "home-yt-audio",
+                        "Audio",
+                        effective_mode == YtMode::Audio,
+                        |s: &mut AppState| s.yt_mode = YtMode::Audio,
+                    ))
+                    .child(home_opt_btn(
+                        p,
+                        "home-yt-video",
+                        "Video",
+                        effective_mode == YtMode::Video,
+                        |s: &mut AppState| s.yt_mode = YtMode::Video,
+                    ))
+                    .child(el().w(1.0).h(14.0).mx(2.0).fill(k.c.border_muted));
+            }
+            match effective_mode {
+                YtMode::Audio => {
+                    for fmt in YtAudioFormat::ALL {
+                        let active = s.yt_audio_format == fmt;
+                        controls = controls.child(home_opt_btn(
+                            p,
+                            format!("home-yt-afmt-{}", fmt.cli()),
+                            fmt.label(),
+                            active,
+                            move |s: &mut AppState| s.yt_audio_format = fmt,
+                        ));
+                    }
+                }
+                YtMode::Video => {
+                    for q in YtVideoQuality::ALL {
+                        let active = s.yt_video_quality == q;
+                        controls = controls.child(home_opt_btn(
+                            p,
+                            format!("home-yt-vq-{}", q.label().to_lowercase()),
+                            q.label(),
+                            active,
+                            move |s: &mut AppState| s.yt_video_quality = q,
+                        ));
+                    }
+                    controls = controls.child(el().w(1.0).h(14.0).mx(2.0).fill(k.c.border_muted));
+                    for c in YtVideoContainer::ALL {
+                        let active = s.yt_video_container == c;
+                        controls = controls.child(home_opt_btn(
+                            p,
+                            format!("home-yt-vc-{}", c.cli()),
+                            c.label(),
+                            active,
+                            move |s: &mut AppState| s.yt_video_container = c,
+                        ));
+                    }
+                }
+            }
+            el().grow(1.0).min_w(0.0).child(controls)
+        }
+        None => mode_seg,
+    };
+
+    let submit_btn = IconButton::new(if detected_link.is_some() {
+        &ic::DOWNLOAD
+    } else {
+        &ic::ARROW_UP
+    })
+    .label(if detected_link.is_some() { "Download" } else { "Search" })
+    .help(if detected_link.is_some() {
+        "Open in Music/Video and download"
+    } else {
+        "Search media"
+    })
+    .variant(IconButtonVariant::Submit)
+    .control_size(ControlSize::Regular)
+    .on_press(|s: &mut AppState, tx: &mut Tx| s.submit_home_search(tx))
+    .build(k)
+    .key("home-search-go");
 
     // Clean, borderless composer directly on surface_base (no outer card wrapper).
     let composer = col()
@@ -212,8 +302,9 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
             row()
                 .w_full()
                 .justify_between()
+                .gap(8.0)
                 .center_y()
-                .child(mode_seg)
+                .child(left_controls)
                 .child(submit_btn),
         );
 
@@ -268,9 +359,65 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
             row()
                 .w_full()
                 .gap(8.0)
-                .child(stub_tool_card(p, "mod-video", &ic::VIDEO, "Video"))
-                .child(stub_tool_card(p, "mod-sfx", &ic::VOLUME_2, "SFX"))
-                .child(stub_tool_card(p, "mod-music", &ic::MUSIC, "Music")),
+                .child(tool_card(
+                    p,
+                    "mod-fonts",
+                    PinnedTab::Fonts,
+                    &ic::TYPE,
+                    "Fonts",
+                    "Google Fonts Downloader",
+                    |s, tx| s.navigate(Route::Fonts, tx),
+                ))
+                .child(tool_card(
+                    p,
+                    "mod-removebg",
+                    PinnedTab::RemoveBg,
+                    &ic::SCISSORS,
+                    "Remove BG",
+                    "Remove BG",
+                    |s, tx| s.navigate(Route::RemoveBg, tx),
+                ))
+                .child(tool_card(
+                    p,
+                    "mod-convert",
+                    PinnedTab::VideoConvert,
+                    &ic::ARROW_LEFT_RIGHT,
+                    "Convert",
+                    "Video Converter",
+                    |s, tx| s.navigate(Route::VideoConvert, tx),
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(tool_card(
+                    p,
+                    "mod-sfx",
+                    PinnedTab::Sfx,
+                    &ic::VOLUME_2,
+                    "SFX",
+                    "Myinstants SFX Grabber",
+                    |s, tx| s.navigate(Route::Sfx, tx),
+                ))
+                .child(tool_card(
+                    p,
+                    "mod-music",
+                    PinnedTab::Music,
+                    &ic::MUSIC,
+                    "Music",
+                    "Music Grabber (yt-dlp)",
+                    |s, tx| s.navigate(Route::Music, tx),
+                ))
+                .child(tool_card(
+                    p,
+                    "mod-video",
+                    PinnedTab::Video,
+                    &ic::VIDEO,
+                    "Video",
+                    "Video Grabber (yt-dlp)",
+                    |s, tx| s.navigate(Route::Video, tx),
+                )),
         );
 
     let hotkey_owned = crate::config::hotkey_keys(&s.config.global_hotkey);
@@ -310,39 +457,46 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(18.0)
         .fill(k.c.surface_base)
-        .padding(16.0)
-        .gap(18.0)
+        .padding(12.0)
+        .gap(10.0)
         .child(composer)
         .child(tool_cards)
         .child(el().grow(1.0))
         .child(footer_row)
 }
 
-fn stub_tool_card(p: Paint, key: &'static str, ic_ref: &'static Icon, title: &'static str) -> El {
+fn home_opt_btn<F>(
+    p: Paint,
+    key: impl Into<String>,
+    label: &'static str,
+    active: bool,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut AppState) + 'static,
+{
     let k = p.k;
-    col()
-        .key(key)
-        .role("button")
-        .label(format!("{title} (coming soon)"))
-        .help(format!("{title} (coming soon)"))
-        .disabled(true)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(88.0)
-        .padding(12.0)
-        .gap(10.0)
-        .center()
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(p.hair, k.c.border_muted)
-        .opacity(0.45)
-        .child(icon_glyph(ic_ref, 26.0, k.c.icon_muted))
-        .child(
-            text(title)
-                .font(p.label())
-                .color(k.c.text_muted)
-                .a11y_hidden(),
-        )
+    let (bg, hover_bg, fg) = if active {
+        (k.c.bg_contrast, k.on(k.c.contrast_hover, k.c.bg_contrast), k.c.text_contrast)
+    } else {
+        (k.c.layer_02, k.c.layer_03, k.c.text_muted)
+    };
+    row()
+        .key(key.into())
+        .role("tab")
+        .label(label)
+        .checked(active)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(26.0)
+        .px(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(bg)
+        .hover(hover_bg)
+        .press(k.c.pressed)
+        .on_press(on_press)
+        .child(text(label).font(p.micro()).color(fg).a11y_hidden())
 }
 
 fn tool_card(

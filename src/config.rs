@@ -136,11 +136,37 @@ pub enum PinnedTab {
     Media,
     Notes,
     Browser,
+    Fonts,
+    RemoveBg,
+    VideoConvert,
+    Sfx,
+    Music,
+    Video,
     Settings,
 }
 
 impl PinnedTab {
-    pub const ALL: [Self; 5] = [Self::Home, Self::Media, Self::Notes, Self::Browser, Self::Settings];
+    pub const ALL: [Self; 11] = [
+        Self::Home,
+        Self::Media,
+        Self::Notes,
+        Self::Browser,
+        Self::Fonts,
+        Self::RemoveBg,
+        Self::VideoConvert,
+        Self::Sfx,
+        Self::Music,
+        Self::Video,
+        Self::Settings,
+    ];
+
+    pub const DEFAULT_PINNED: [Self; 5] = [
+        Self::Home,
+        Self::Media,
+        Self::Notes,
+        Self::Browser,
+        Self::Settings,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -148,6 +174,12 @@ impl PinnedTab {
             Self::Media => "Media",
             Self::Notes => "Notes",
             Self::Browser => "Browser",
+            Self::Fonts => "Fonts",
+            Self::RemoveBg => "Remove BG",
+            Self::VideoConvert => "Convert",
+            Self::Sfx => "SFX",
+            Self::Music => "Music",
+            Self::Video => "Video",
             Self::Settings => "Settings",
         }
     }
@@ -158,6 +190,12 @@ impl PinnedTab {
             Self::Media => "media",
             Self::Notes => "notes",
             Self::Browser => "browser",
+            Self::Fonts => "fonts",
+            Self::RemoveBg => "removebg",
+            Self::VideoConvert => "convert",
+            Self::Sfx => "sfx",
+            Self::Music => "music",
+            Self::Video => "video",
             Self::Settings => "settings",
         }
     }
@@ -318,6 +356,139 @@ pub fn parse_search_depth(label: &str) -> u32 {
         .unwrap_or(2)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum BrowserSearchEngine {
+    #[default]
+    GoogleImages,
+    Google,
+    DuckDuckGo,
+    Bing,
+    Brave,
+}
+
+impl BrowserSearchEngine {
+    pub const ALL: [Self; 5] = [
+        Self::GoogleImages,
+        Self::Google,
+        Self::DuckDuckGo,
+        Self::Bing,
+        Self::Brave,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GoogleImages => "Google Images",
+            Self::Google => "Google",
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Bing => "Bing",
+            Self::Brave => "Brave",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|e| e.label() == label)
+            .unwrap_or(Self::GoogleImages)
+    }
+
+    pub fn search_url(self, query: &str) -> String {
+        let q = urlencoding::encode(query);
+        match self {
+            Self::GoogleImages => format!("https://www.google.com/search?tbm=isch&q={q}"),
+            Self::Google => format!("https://www.google.com/search?q={q}"),
+            Self::DuckDuckGo => format!("https://duckduckgo.com/?q={q}"),
+            Self::Bing => format!("https://www.bing.com/search?q={q}"),
+            Self::Brave => format!("https://search.brave.com/search?q={q}"),
+        }
+    }
+}
+
+pub const BROWSER_ZOOM_PRESETS: &[(f32, &str)] = &[
+    (0.75, "75%"),
+    (0.8, "80%"),
+    (0.9, "90%"),
+    (1.0, "100%"),
+    (1.1, "110%"),
+    (1.25, "125%"),
+    (1.5, "150%"),
+];
+
+pub fn browser_zoom_label(zoom: f32) -> &'static str {
+    BROWSER_ZOOM_PRESETS
+        .iter()
+        .min_by(|a, b| (a.0 - zoom).abs().total_cmp(&(b.0 - zoom).abs()))
+        .map(|(_, l)| *l)
+        .unwrap_or("100%")
+}
+
+pub fn parse_browser_zoom(label: &str) -> f32 {
+    BROWSER_ZOOM_PRESETS
+        .iter()
+        .find(|(_, l)| *l == label)
+        .map(|(v, _)| *v)
+        .unwrap_or(1.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum YtCookiesBrowser {
+    #[default]
+    None,
+    Chrome,
+    Edge,
+    Firefox,
+    Brave,
+    Opera,
+    Vivaldi,
+    Chromium,
+    Waterfox,
+    Thorium,
+    Helium,
+}
+
+impl YtCookiesBrowser {
+    pub const ALL: [Self; 11] = [
+        Self::None,
+        Self::Chrome,
+        Self::Edge,
+        Self::Firefox,
+        Self::Brave,
+        Self::Opera,
+        Self::Vivaldi,
+        Self::Chromium,
+        Self::Waterfox,
+        Self::Thorium,
+        Self::Helium,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::Chrome => "Chrome",
+            Self::Edge => "Edge",
+            Self::Firefox => "Firefox",
+            Self::Brave => "Brave",
+            Self::Opera => "Opera",
+            Self::Vivaldi => "Vivaldi",
+            Self::Chromium => "Chromium",
+            Self::Waterfox => "Waterfox",
+            Self::Thorium => "Thorium",
+            Self::Helium => "Helium",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|b| b.label() == label)
+            .unwrap_or(Self::None)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
@@ -334,7 +505,23 @@ pub struct AppConfig {
     pub max_cache_mb: u64,
     pub browser_auto_import: bool,
     pub browser_adblock: bool,
+    pub browser_block_popups: bool,
+    pub browser_mute: bool,
+    pub browser_zoom: f32,
+    pub browser_search_engine: BrowserSearchEngine,
+    pub browser_home_url: String,
     pub show_bookmarks_bar: bool,
+    pub ytdlp_cookies_browser: YtCookiesBrowser,
+    pub ytdlp_default_audio_format: String,
+    pub ytdlp_default_video_quality: String,
+    pub ytdlp_default_video_container: String,
+    pub font_default_format: String,
+    pub font_include_italic_default: bool,
+    pub vc_default_format: String,
+    pub vc_default_codec: String,
+    pub vc_default_resolution: String,
+    pub rmbg_default_engine: String,
+    pub sfx_auto_cache: bool,
     pub auto_check_updates: bool,
     pub global_hotkey: String,
     pub bookmarks: Vec<BrowserBookmark>,
@@ -370,12 +557,28 @@ impl Default for AppConfig {
             max_cache_mb: 500,
             browser_auto_import: true,
             browser_adblock: true,
+            browser_block_popups: true,
+            browser_mute: false,
+            browser_zoom: 1.0,
+            browser_search_engine: BrowserSearchEngine::GoogleImages,
+            browser_home_url: "https://www.google.com/imghp".into(),
             show_bookmarks_bar: true,
+            ytdlp_cookies_browser: YtCookiesBrowser::None,
+            ytdlp_default_audio_format: "mp3".into(),
+            ytdlp_default_video_quality: "best".into(),
+            ytdlp_default_video_container: "mp4".into(),
+            font_default_format: "ttf".into(),
+            font_include_italic_default: false,
+            vc_default_format: "mp4".into(),
+            vc_default_codec: "h264".into(),
+            vc_default_resolution: "source".into(),
+            rmbg_default_engine: "auto".into(),
+            sfx_auto_cache: false,
             auto_check_updates: true,
             global_hotkey: "ctrl+shift+k".into(),
             bookmarks: default_bookmarks(),
             browser_history: Vec::new(),
-            pinned_tabs: PinnedTab::ALL.to_vec(),
+            pinned_tabs: PinnedTab::DEFAULT_PINNED.to_vec(),
             favourites_display: FavouritesDisplay::default(),
             media_view_mode: MediaViewMode::default(),
             search_depth: 2,

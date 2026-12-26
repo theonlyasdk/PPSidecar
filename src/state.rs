@@ -1,6 +1,19 @@
 use crate::browser;
 use crate::browser::cookies::{DetectedBrowser, ImportedCookie};
 use crate::browser::webview2::{BrowserEvent, WebView2Host};
+use crate::browser::BrowserErrorInfo;
+use crate::tools::audio_player::{AudioPlayer, PlaybackSnapshot, PlaybackStatus};
+use crate::tools::fonts::{self, FontCategory, FontFamily, FontFormat};
+use crate::tools::removebg::{self, BgEngine, BgFill, RemoveBgOptions};
+use crate::tools::sfx::{self, SfxItem};
+use crate::tools::video_convert::{
+    self, ConvertOptions, MediaProbe, VideoCodec, VideoFormat, VideoFps, VideoQuality,
+    VideoResolution,
+};
+use crate::tools::ytdlp::{
+    self, YtAudioFormat, YtFinishedItem, YtMode, YtOptions, YtStreamEvent, YtVideoContainer,
+    YtVideoQuality,
+};
 use crate::cache::{self, CacheRequest, CacheStats, ImportQueueItem};
 use crate::config::{
     self, AppConfig, BrowserBookmark, CustomPageSource, DockMode, FavouritesDisplay, MediaViewMode,
@@ -15,7 +28,9 @@ use crate::platform::updater::{self, UpdateInfo};
 use crate::platform::win32;
 use crate::providers::guard::{ProviderHealth, RequestGuard};
 use crate::providers::{self, CacheState, MediaItem, ProviderStatus, custom_page};
-use rune::{AnimationControl, AppHandle, Image, ImageCache, PointerPress, TextEdit, Tx, Waker};
+use rune::{
+    AnimationControl, AppHandle, Image, ImageCache, ImageLimits, PointerPress, TextEdit, Tx, Waker,
+};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -28,6 +43,7 @@ pub enum SettingsTab {
     General,
     Sources,
     Browser,
+    Tools,
     Storage,
     About,
 }
@@ -38,10 +54,34 @@ impl SettingsTab {
             Self::General => "General",
             Self::Sources => "Sources",
             Self::Browser => "Browser",
+            Self::Tools => "Tools",
             Self::Storage => "Storage",
             Self::About => "About",
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolUpdateDialog {
+    pub tool_id: crate::tools::updater::ToolId,
+    pub busy: bool,
+    pub progress: f32,
+    pub status: String,
+    pub error: Option<String>,
+    pub done_msg: Option<String>,
+}
+
+const MAX_LIVE_THUMBS: usize = 180;
+const MAX_MEDIA_RESULTS: usize = 600;
+
+#[derive(Debug, Clone)]
+pub struct VideoQueueItem {
+    pub path: PathBuf,
+    pub probe: MediaProbe,
+    pub output_path: Option<PathBuf>,
+    pub output_size: Option<u64>,
+    pub error: Option<String>,
+    pub done: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +90,12 @@ pub enum Route {
     Media,
     Notes,
     Browser,
+    Fonts,
+    RemoveBg,
+    VideoConvert,
+    Sfx,
+    Music,
+    Video,
     Settings(SettingsTab),
 }
 
@@ -180,6 +226,21 @@ impl SharedRuntime {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum ItemInfoKind {
+    Sfx(SfxItem),
+    YtDlp(YtFinishedItem, Option<Image>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemInfoModal {
+    pub kind: ItemInfoKind,
+    pub origin_rect: Option<[f32; 4]>,
+    pub opened_at: Instant,
+    pub closing_at: Option<Instant>,
+    pub copied_field: Option<(&'static str, Instant)>,
+}
+
 pub struct AppState {
     pub config: AppConfig,
     pub route: Route,
@@ -218,6 +279,9 @@ pub struct AppState {
 
     pub thumbs: HashMap<String, Image>,
     pub thumb_anims: HashMap<String, AnimationControl>,
+    pub thumb_loaded_at: HashMap<String, Instant>,
+    pub thumb_last_used: HashMap<String, u64>,
+    pub thumb_tick: u64,
     pub thumb_loading: HashSet<String>,
     pub thumb_failed: HashSet<String>,
     pub image_cache: Option<ImageCache>,
@@ -227,11 +291,14 @@ pub struct AppState {
     pub lightbox_id: Option<String>,
     pub lightbox_image: Option<Image>,
     pub lightbox_loading: bool,
+    pub lightbox_loaded_at: Option<Instant>,
     pub lightbox_zoom: f32,
     pub lightbox_pan: (f32, f32),
     pub lightbox_pan_start: Option<(f32, f32)>,
     pub lightbox_file_size: Option<u64>,
     pub shimmer_phase: f32,
+    pub shimmer_epoch: Instant,
+    pub last_anim_tick: Instant,
 
     pub home_search_focused: bool,
     pub media_search_focused: bool,
@@ -252,7 +319,146 @@ pub struct AppState {
 
     pub browser_current_url: String,
     pub browser_downloads: Vec<ImportQueueItem>,
-    pub browser_error: Option<String>,
+    pub browser_error: Option<BrowserErrorInfo>,
+    pub browser_loading: bool,
+    pub browser_progress_target: f32,
+    pub browser_progress_display: f32,
+    pub browser_progress_alpha: f32,
+    pub browser_progress_done_at: Option<Instant>,
+    pub browser_loading_started_at: Option<Instant>,
+    pub bookmark_favicons: HashMap<String, Image>,
+    pub bookmark_favicon_loading: HashSet<String>,
+    pub bookmark_favicon_failed: HashSet<String>,
+
+    // Google Fonts Downloader tool
+    pub font_catalog: Vec<FontFamily>,
+    pub font_catalog_loading: bool,
+    pub font_catalog_loaded: bool,
+    pub font_search: TextEdit,
+    pub font_category: FontCategory,
+    pub font_format: FontFormat,
+    pub font_selected: Option<String>,
+    pub font_weights_selected: Vec<u16>,
+    pub font_include_italic: bool,
+    pub font_downloading: bool,
+    pub font_progress: f32,
+    pub font_progress_label: String,
+    pub font_last_dir: Option<PathBuf>,
+    pub font_last_count: usize,
+    pub font_last_installed: usize,
+    pub font_error: Option<String>,
+    pub font_previews: HashMap<String, (Image, u32, u32)>,
+    pub font_preview_loaded_at: HashMap<String, Instant>,
+    pub font_preview_loading: HashSet<String>,
+    pub font_preview_failed: HashSet<String>,
+    pub font_preview_sem: Arc<tokio::sync::Semaphore>,
+    pub font_specimen: Option<(String, Image, u32, u32)>,
+    pub font_specimen_loading: Option<String>,
+    pub font_specimen_loaded_at: Option<Instant>,
+    pub font_specimen_weight: u16,
+    pub font_specimen_italic: bool,
+    pub font_last_preview_sig: String,
+
+    // Remove BG tool
+    pub rmbg_python: Option<String>,
+    pub rmbg_input_path: Option<PathBuf>,
+    pub rmbg_input_image: Option<Image>,
+    pub rmbg_input_dims: Option<(u32, u32)>,
+    pub rmbg_output_path: Option<PathBuf>,
+    pub rmbg_output_image: Option<Image>,
+    pub rmbg_output_dims: Option<(u32, u32)>,
+    pub rmbg_output_size: Option<u64>,
+    pub rmbg_engine: BgEngine,
+    pub rmbg_fill: BgFill,
+    pub rmbg_threshold: f32,
+    pub rmbg_feather: f32,
+    pub rmbg_trim: bool,
+    pub rmbg_show_after: bool,
+    pub rmbg_busy: bool,
+    pub rmbg_error: Option<String>,
+    pub rmbg_last_engine: Option<&'static str>,
+
+    // Video Converter tool
+    pub vc_ffmpeg: Option<String>,
+    pub vc_ffprobe: Option<String>,
+    pub vc_files: Vec<VideoQueueItem>,
+    pub vc_format: VideoFormat,
+    pub vc_codec: VideoCodec,
+    pub vc_resolution: VideoResolution,
+    pub vc_quality: VideoQuality,
+    pub vc_fps: VideoFps,
+    pub vc_mute: bool,
+    pub vc_busy: bool,
+    pub vc_progress: f32,
+    pub vc_speed: Option<String>,
+    pub vc_active_idx: usize,
+    pub vc_cancel: Arc<AtomicBool>,
+    pub vc_error: Option<String>,
+
+    // Shared audio preview player (SFX & downloaded audio)
+    pub audio_player: AudioPlayer,
+    pub audio_snap: PlaybackSnapshot,
+
+    // SFX Grabber (Myinstants)
+    pub sfx_query: TextEdit,
+    pub sfx_results: Vec<SfxItem>,
+    pub sfx_loading: bool,
+    pub sfx_loading_more: bool,
+    pub sfx_has_more: bool,
+    pub sfx_page: u32,
+    pub sfx_last_query: String,
+    pub sfx_loaded_once: bool,
+    pub sfx_error: Option<String>,
+    pub sfx_fetching_id: Option<String>,
+    pub sfx_saving_id: Option<String>,
+    pub sfx_pending_play_id: Option<String>,
+    pub sfx_search_seq: u64,
+    /// `(id, last_progress_frac, ended_at)` for smooth progress fade-out after playback stops.
+    pub sfx_fade: Option<(String, f32, Instant)>,
+
+    // yt-dlp Music & Video Grabber
+    pub yt_bin: Option<String>,
+    pub yt_installing: bool,
+    pub yt_install_progress: f32,
+    pub yt_url: TextEdit,
+    pub yt_mode: YtMode,
+    pub yt_audio_format: YtAudioFormat,
+    pub yt_video_quality: YtVideoQuality,
+    pub yt_video_container: YtVideoContainer,
+    pub yt_busy: bool,
+    pub yt_phase: String,
+    pub yt_title: String,
+    pub yt_progress_target: f32,
+    pub yt_progress_display: f32,
+    pub yt_speed: Option<String>,
+    pub yt_eta: Option<String>,
+    pub yt_wave_epoch: Instant,
+    pub yt_error: Option<String>,
+    pub yt_err_copied_at: Option<Instant>,
+    pub yt_log: Vec<String>,
+    pub yt_log_open: bool,
+    pub yt_log_copied_at: Option<Instant>,
+    pub yt_cancel: Arc<AtomicBool>,
+    pub yt_finished: Vec<(YtFinishedItem, Option<Image>)>,
+    pub yt_history_loaded: bool,
+    pub yt_confirm_redl: Option<YtFinishedItem>,
+    pub yt_last_thumb_url: Option<String>,
+    pub yt_last_duration: Option<f64>,
+
+    // Shared double-click hero-lerp item info modal (SFX & yt-dlp)
+    pub item_info_dialog: Option<ItemInfoModal>,
+
+    // Unified top search bar morph transition across routes
+    pub route_changed_at: Instant,
+    pub search_morph_from_w: f32,
+    pub search_morph_cur_w: f32,
+
+    // Tool probe & updater state (Settings -> Tools)
+    pub tools_probe_done: bool,
+    pub tools_info: Vec<crate::tools::updater::ToolInfo>,
+    pub tools_info_loading: bool,
+    pub tool_update_dialog: Option<ToolUpdateDialog>,
+    pub browser_home_edit: TextEdit,
 
     pub detected_browsers: Vec<DetectedBrowser>,
     pub selected_browser_id: Option<String>,
@@ -362,6 +568,58 @@ impl AppState {
                 .unwrap_or_default();
             api_key_edits.insert(def.id.to_string(), TextEdit::new(val));
         }
+        let init_font_format = if config.font_default_format == "woff2" {
+            FontFormat::Woff2
+        } else {
+            FontFormat::Ttf
+        };
+        let init_font_italic = config.font_include_italic_default;
+        let init_rmbg_engine = match config.rmbg_default_engine.as_str() {
+            "ai" => BgEngine::Ai,
+            "fast" => BgEngine::Fast,
+            _ => BgEngine::Auto,
+        };
+        let init_vc_format = match config.vc_default_format.as_str() {
+            "mov" => VideoFormat::Mov,
+            "webm" => VideoFormat::Webm,
+            "mkv" => VideoFormat::Mkv,
+            "gif" => VideoFormat::Gif,
+            "mp3" => VideoFormat::Mp3,
+            "wav" => VideoFormat::Wav,
+            _ => VideoFormat::Mp4,
+        };
+        let init_vc_codec = match config.vc_default_codec.as_str() {
+            "h265" => VideoCodec::H265,
+            "prores" => VideoCodec::ProRes,
+            "copy" => VideoCodec::Copy,
+            _ => VideoCodec::H264,
+        };
+        let init_vc_res = match config.vc_default_resolution.as_str() {
+            "4k" => VideoResolution::Uhd4k,
+            "1080p" => VideoResolution::Fhd1080,
+            "720p" => VideoResolution::Hd720,
+            "480p" => VideoResolution::Sd480,
+            _ => VideoResolution::Source,
+        };
+        let init_yt_afmt = match config.ytdlp_default_audio_format.as_str() {
+            "m4a" => YtAudioFormat::M4a,
+            "wav" => YtAudioFormat::Wav,
+            "flac" => YtAudioFormat::Flac,
+            "opus" => YtAudioFormat::Opus,
+            _ => YtAudioFormat::Mp3,
+        };
+        let init_yt_vq = match config.ytdlp_default_video_quality.as_str() {
+            "1080p" => YtVideoQuality::Q1080,
+            "720p" => YtVideoQuality::Q720,
+            "480p" => YtVideoQuality::Q480,
+            _ => YtVideoQuality::Best,
+        };
+        let init_yt_vc = match config.ytdlp_default_video_container.as_str() {
+            "mkv" => YtVideoContainer::Mkv,
+            "webm" => YtVideoContainer::Webm,
+            _ => YtVideoContainer::Mp4,
+        };
+        let init_browser_home = config.browser_home_url.clone();
         Self {
             config,
             route: Route::Home,
@@ -396,6 +654,9 @@ impl AppState {
             api_key_edits,
             thumbs: HashMap::new(),
             thumb_anims: HashMap::new(),
+            thumb_loaded_at: HashMap::new(),
+            thumb_last_used: HashMap::new(),
+            thumb_tick: 0,
             thumb_loading: HashSet::new(),
             thumb_failed: HashSet::new(),
             image_cache: None,
@@ -404,11 +665,14 @@ impl AppState {
             lightbox_id: None,
             lightbox_image: None,
             lightbox_loading: false,
+            lightbox_loaded_at: None,
             lightbox_zoom: 1.0,
             lightbox_pan: (0.0, 0.0),
             lightbox_pan_start: None,
             lightbox_file_size: None,
             shimmer_phase: 0.0,
+            shimmer_epoch: Instant::now(),
+            last_anim_tick: Instant::now(),
             home_search_focused: false,
             media_search_focused: false,
             browser_url_focused: false,
@@ -427,6 +691,135 @@ impl AppState {
             browser_current_url: browser_initial.into(),
             browser_downloads: Vec::new(),
             browser_error: None,
+            browser_loading: false,
+            browser_progress_target: 0.0,
+            browser_progress_display: 0.0,
+            browser_progress_alpha: 0.0,
+            browser_progress_done_at: None,
+            browser_loading_started_at: None,
+            bookmark_favicons: HashMap::new(),
+            bookmark_favicon_loading: HashSet::new(),
+            bookmark_favicon_failed: HashSet::new(),
+            font_catalog: fonts::fallback_catalog(),
+            font_catalog_loading: false,
+            font_catalog_loaded: false,
+            font_search: TextEdit::new(""),
+            font_category: FontCategory::All,
+            font_format: init_font_format,
+            font_selected: Some("Inter".into()),
+            font_weights_selected: vec![400, 500, 600, 700],
+            font_include_italic: init_font_italic,
+            font_downloading: false,
+            font_progress: 0.0,
+            font_progress_label: String::new(),
+            font_last_dir: None,
+            font_last_count: 0,
+            font_last_installed: 0,
+            font_error: None,
+            font_previews: HashMap::new(),
+            font_preview_loaded_at: HashMap::new(),
+            font_preview_loading: HashSet::new(),
+            font_preview_failed: HashSet::new(),
+            font_preview_sem: Arc::new(tokio::sync::Semaphore::new(6)),
+            font_specimen: None,
+            font_specimen_loading: None,
+            font_specimen_loaded_at: None,
+            font_specimen_weight: 400,
+            font_specimen_italic: false,
+            font_last_preview_sig: String::new(),
+            rmbg_python: None,
+            rmbg_input_path: None,
+            rmbg_input_image: None,
+            rmbg_input_dims: None,
+            rmbg_output_path: None,
+            rmbg_output_image: None,
+            rmbg_output_dims: None,
+            rmbg_output_size: None,
+            rmbg_engine: init_rmbg_engine,
+            rmbg_fill: BgFill::Transparent,
+            rmbg_threshold: 0.22,
+            rmbg_feather: 0.35,
+            rmbg_trim: false,
+            rmbg_show_after: false,
+            rmbg_busy: false,
+            rmbg_error: None,
+            rmbg_last_engine: None,
+            vc_ffmpeg: {
+                let p = cache::shared_bin_dir().join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+                p.is_file().then(|| p.to_string_lossy().to_string())
+            },
+            vc_ffprobe: {
+                let p = cache::shared_bin_dir().join(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+                p.is_file().then(|| p.to_string_lossy().to_string())
+            },
+            vc_files: Vec::new(),
+            vc_format: init_vc_format,
+            vc_codec: init_vc_codec,
+            vc_resolution: init_vc_res,
+            vc_quality: VideoQuality::Balanced,
+            vc_fps: VideoFps::Source,
+            vc_mute: false,
+            vc_busy: false,
+            vc_progress: 0.0,
+            vc_speed: None,
+            vc_active_idx: 0,
+            vc_cancel: Arc::new(AtomicBool::new(false)),
+            vc_error: None,
+            audio_player: AudioPlayer::new(),
+            audio_snap: PlaybackSnapshot::default(),
+            sfx_query: TextEdit::new(""),
+            sfx_results: Vec::new(),
+            sfx_loading: false,
+            sfx_loading_more: false,
+            sfx_has_more: false,
+            sfx_page: 1,
+            sfx_last_query: String::new(),
+            sfx_loaded_once: false,
+            sfx_error: None,
+            sfx_fetching_id: None,
+            sfx_saving_id: None,
+            sfx_pending_play_id: None,
+            sfx_search_seq: 0,
+            sfx_fade: None,
+            yt_bin: {
+                let p = cache::shared_bin_dir().join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+                p.is_file().then(|| p.to_string_lossy().to_string())
+            },
+            yt_installing: false,
+            yt_install_progress: 0.0,
+            yt_url: TextEdit::new(""),
+            yt_mode: YtMode::Audio,
+            yt_audio_format: init_yt_afmt,
+            yt_video_quality: init_yt_vq,
+            yt_video_container: init_yt_vc,
+            yt_busy: false,
+            yt_phase: String::new(),
+            yt_title: String::new(),
+            yt_progress_target: 0.0,
+            yt_progress_display: 0.0,
+            yt_speed: None,
+            yt_eta: None,
+            yt_wave_epoch: Instant::now(),
+            yt_error: None,
+            yt_err_copied_at: None,
+            yt_log: Vec::new(),
+            yt_log_open: false,
+            yt_log_copied_at: None,
+            yt_cancel: Arc::new(AtomicBool::new(false)),
+            yt_finished: Vec::new(),
+            yt_history_loaded: false,
+            yt_confirm_redl: None,
+            yt_last_thumb_url: None,
+            yt_last_duration: None,
+            item_info_dialog: None,
+            route_changed_at: Instant::now() - Duration::from_secs(1),
+            search_morph_from_w: 0.0,
+            search_morph_cur_w: 0.0,
+            tools_probe_done: false,
+            tools_info: Vec::new(),
+            tools_info_loading: false,
+            tool_update_dialog: None,
+            browser_home_edit: TextEdit::new(init_browser_home),
             detected_browsers,
             selected_browser_id,
             cookie_import_busy: false,
@@ -503,9 +896,26 @@ impl AppState {
         }
     }
 
+    pub fn search_trailing_target_w(route: Route) -> f32 {
+        match route {
+            Route::Sfx => 42.0,                // 6px gap + 36px Folder button
+            Route::Music | Route::Video => 148.0, // 6px gap + 36px Paste + 6px gap + ~100px Download
+            _ => 0.0,
+        }
+    }
+
+    pub fn search_morph_t(&self) -> f32 {
+        let t = (self.route_changed_at.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
     pub fn navigate(&mut self, route: Route, tx: &mut Tx) {
         self.open_overlay = None;
         self.pin_ctx_menu = None;
+        if self.route != route {
+            self.search_morph_from_w = self.search_morph_cur_w;
+            self.route_changed_at = Instant::now();
+        }
         self.route = route;
         match route {
             Route::Settings(SettingsTab::Sources) => {
@@ -519,8 +929,38 @@ impl AppState {
             Route::Settings(SettingsTab::Browser) => {
                 self.refresh_detected_browsers();
             }
+            Route::Settings(SettingsTab::Tools) => {
+                self.refresh_tools_info();
+            }
             Route::Browser => {
                 self.sync_webview(true);
+                self.fetch_bookmark_favicons();
+            }
+            Route::Fonts => {
+                self.ensure_font_catalog();
+                self.ensure_font_specimen();
+                self.ensure_visible_font_previews();
+            }
+            Route::RemoveBg => {
+                self.ensure_tool_probes();
+            }
+            Route::VideoConvert => {
+                self.ensure_tool_probes();
+            }
+            Route::Sfx => {
+                if !self.sfx_loaded_once && !self.sfx_loading {
+                    self.start_sfx_search(false);
+                }
+            }
+            Route::Music => {
+                self.yt_mode = YtMode::Audio;
+                self.ensure_tool_probes();
+                self.ensure_yt_history_loaded();
+            }
+            Route::Video => {
+                self.yt_mode = YtMode::Video;
+                self.ensure_tool_probes();
+                self.ensure_yt_history_loaded();
             }
             _ => {}
         }
@@ -543,12 +983,9 @@ impl AppState {
         self.selected_id = None;
         self.search_empty_notice = None;
         if self.route == Route::Media && !self.media_query.text.trim().is_empty() {
+            self.clear_thumb_cache();
             self.results.clear();
             self.statuses.clear();
-            self.thumbs.clear();
-            self.thumb_anims.clear();
-            self.thumb_loading.clear();
-            self.thumb_failed.clear();
             self.lightbox_id = None;
             self.lightbox_image = None;
             self.start_search();
@@ -569,15 +1006,22 @@ impl AppState {
     }
 
     pub fn webview_should_be_visible(&self) -> bool {
-        // Do not blank the entire embedded browser on transient toasts.
+        let url_ac_open = self.browser_url_focused
+            && !self.browser_url_suggestions(&self.browser_url.text).is_empty();
+        // Hide the native WebView2 HWND whenever a friendly error card or active popup/overlay is visible.
         self.route == Route::Browser
+            && self.browser_error.is_none()
             && !self.collapsed_ui
             && self.open_overlay.is_none()
             && self.pin_ctx_menu.is_none()
             && self.bm_ctx_menu.is_none()
-            && !self.browser_url_focused
+            && !url_ac_open
             && self.lightbox_id.is_none()
             && !self.palette_open
+            && !self.yt_log_open
+            && self.yt_confirm_redl.is_none()
+            && self.item_info_dialog.is_none()
+            && self.tool_update_dialog.is_none()
     }
 
     pub fn set_ui_scale(&mut self, scale: f32) {
@@ -603,12 +1047,48 @@ impl AppState {
         self.webview.set_bounds_and_visible(rect, visible);
     }
 
+    pub fn begin_browser_loading(&mut self) {
+        self.browser_error = None;
+        let was_idle = !self.browser_loading || self.browser_progress_done_at.is_some();
+        if was_idle {
+            self.browser_progress_display = 0.0;
+            self.browser_progress_target = 0.10;
+            self.browser_progress_alpha = self.browser_progress_alpha.max(0.25);
+        }
+        self.browser_loading = true;
+        self.browser_progress_done_at = None;
+        self.browser_loading_started_at = Some(Instant::now());
+    }
+
+    pub fn set_browser_progress(&mut self, value: f32) {
+        let v = value.clamp(0.0, 1.0);
+        if v >= 1.0 {
+            self.browser_progress_target = 1.0;
+        } else if self.browser_loading {
+            self.browser_progress_target = self.browser_progress_target.max(v);
+        }
+    }
+
+    pub fn finish_browser_loading(&mut self) {
+        self.browser_loading = false;
+        self.browser_loading_started_at = None;
+        self.browser_progress_target = 1.0;
+        self.browser_progress_done_at = Some(Instant::now());
+    }
+
     pub fn navigate_browser(&mut self) {
-        let normalized = browser::normalize_url(&self.browser_url.text);
+        let normalized = browser::normalize_url_with_engine(
+            &self.browser_url.text,
+            self.config.browser_search_engine,
+            &self.config.browser_home_url,
+        );
         self.browser_url = TextEdit::new(normalized.clone());
         self.browser_current_url = normalized.clone();
         self.browser_url_focused = false;
-        self.browser_error = None;
+        self.ac_list_hovered = false;
+        self.browser_progress_target = 0.08;
+        self.browser_progress_display = 0.0;
+        self.begin_browser_loading();
         self.config.push_browser_history(&normalized);
         self.save_config();
         if let Some(hwnd) = win32::find_self_window() {
@@ -616,6 +1096,167 @@ impl AppState {
         }
         self.webview.navigate(&normalized);
         self.sync_webview(self.route == Route::Browser);
+    }
+
+    pub fn reload_browser(&mut self) {
+        self.browser_progress_target = 0.08;
+        self.browser_progress_display = 0.0;
+        self.begin_browser_loading();
+        if self.webview.is_ready() {
+            self.webview.reload();
+            self.sync_webview(self.route == Route::Browser);
+        } else {
+            self.restart_browser();
+        }
+    }
+
+    pub fn restart_browser(&mut self) {
+        let url = browser::normalize_url(&self.browser_url.text);
+        self.browser_progress_target = 0.08;
+        self.browser_progress_display = 0.0;
+        self.begin_browser_loading();
+        if let Some(hwnd) = win32::find_self_window() {
+            self.webview.restart(hwnd, &url);
+        }
+        self.sync_webview(self.route == Route::Browser);
+    }
+
+    pub fn fetch_bookmark_favicons(&mut self) {
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let mut hosts: Vec<String> = self
+            .config
+            .bookmarks
+            .iter()
+            .filter_map(|b| browser::favicon_domain(&b.url))
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        let root_opt = self.config.override_root_opt().map(String::from);
+        let cache_dir = cache::app_data_root(root_opt.as_deref()).join("favicons");
+
+        for host in hosts {
+            if self.bookmark_favicons.contains_key(&host)
+                || self.bookmark_favicon_loading.contains(&host)
+                || self.bookmark_favicon_failed.contains(&host)
+            {
+                continue;
+            }
+            self.bookmark_favicon_loading.insert(host.clone());
+            let http = self.http.clone();
+            let h = handle.clone();
+            let dir = cache_dir.clone();
+            self.tokio_rt.spawn(async move {
+                let file_path = dir.join(format!("{}.img", browser::favicon_cache_key(&host)));
+                let bytes_opt = if let Ok(disk) = tokio::fs::read(&file_path).await {
+                    if cache::sniff_real_image(&disk).is_some() {
+                        Some(disk)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let fetched = match bytes_opt {
+                    Some(b) => Some(b),
+                    None => {
+                        let mut found = None;
+                        for cand in browser::favicon_urls(&host) {
+                            if let Ok((b, _, _)) =
+                                cache::fetch_image_bytes(&http, &cand, 512 * 1024).await
+                            {
+                                if cache::sniff_real_image(&b).is_some() {
+                                    let _ = tokio::fs::create_dir_all(&dir).await;
+                                    let _ = tokio::fs::write(&file_path, &b).await;
+                                    found = Some(b);
+                                    break;
+                                }
+                            }
+                        }
+                        found
+                    }
+                };
+
+                h.update_if(move |s, _| {
+                    s.bookmark_favicon_loading.remove(&host);
+                    if let Some(bytes) = fetched {
+                        s.ensure_image_cache();
+                        if let Some(ic) = &s.image_cache {
+                            let arc: Arc<[u8]> = bytes.into();
+                            let img = ic.load_scaled(arc, 16.0, 2.0);
+                            s.bookmark_favicons.insert(host, img);
+                            return true;
+                        }
+                    } else {
+                        s.bookmark_favicon_failed.insert(host);
+                    }
+                    false
+                });
+            });
+        }
+    }
+
+    pub fn ensure_image_cache(&mut self) {
+        if self.image_cache.is_none() {
+            if let Some(w) = &self.waker {
+                let limits = ImageLimits::new()
+                    .with_max_side(2048)
+                    .with_max_pixels(2048 * 2048)
+                    .with_max_alloc(16 * 1024 * 1024)
+                    .with_max_encoded_bytes(16 * 1024 * 1024)
+                    .with_stream_animations_over(4 * 1024 * 1024)
+                    .with_mips(true);
+                self.image_cache = Some(ImageCache::new(w.clone()).with_default_limits(limits));
+            }
+        }
+    }
+
+    pub fn clear_thumb_cache(&mut self) {
+        if let Some(ic) = &self.image_cache {
+            for (_, img) in self.thumbs.drain() {
+                ic.evict(img.id());
+            }
+        } else {
+            self.thumbs.clear();
+        }
+        self.thumb_anims.clear();
+        self.thumb_loaded_at.clear();
+        self.thumb_last_used.clear();
+        self.thumb_loading.clear();
+        self.thumb_failed.clear();
+    }
+
+    fn touch_and_evict_thumbs(&mut self, id: &str) {
+        self.thumb_tick = self.thumb_tick.wrapping_add(1);
+        self.thumb_last_used.insert(id.to_string(), self.thumb_tick);
+        if self.thumbs.len() <= MAX_LIVE_THUMBS {
+            return;
+        }
+        let excess = self.thumbs.len() - MAX_LIVE_THUMBS;
+        let active_lb = self.lightbox_id.clone();
+        let active_hv = self.hovered_card_id.clone();
+        let mut candidates: Vec<(String, u64)> = self
+            .thumbs
+            .keys()
+            .filter(|k| {
+                active_lb.as_deref() != Some(k.as_str())
+                    && active_hv.as_deref() != Some(k.as_str())
+            })
+            .map(|k| (k.clone(), self.thumb_last_used.get(k).copied().unwrap_or(0)))
+            .collect();
+        candidates.sort_by_key(|(_, tick)| *tick);
+        for (old_id, _) in candidates.into_iter().take(excess) {
+            if let Some(img) = self.thumbs.remove(&old_id) {
+                if let Some(ic) = &self.image_cache {
+                    ic.evict(img.id());
+                }
+            }
+            self.thumb_anims.remove(&old_id);
+            self.thumb_loaded_at.remove(&old_id);
+            self.thumb_last_used.remove(&old_id);
+        }
     }
 
     pub fn remove_recent_query(&mut self, query: &str) {
@@ -681,6 +1322,33 @@ impl AppState {
             self.navigate(Route::Media, tx);
             return;
         }
+        if let Some(kind) = ytdlp::detect_media_link_kind(&q) {
+            let normalized = if q.starts_with("http://") || q.starts_with("https://") {
+                q.clone()
+            } else {
+                format!("https://{q}")
+            };
+            self.home_search_focused = false;
+            self.yt_url = TextEdit::new(normalized);
+            let target_route = match kind {
+                ytdlp::MediaLinkKind::YouTubeMusic => {
+                    self.yt_mode = YtMode::Audio;
+                    Route::Music
+                }
+                ytdlp::MediaLinkKind::YouTube => {
+                    if self.yt_mode == YtMode::Video {
+                        Route::Video
+                    } else {
+                        Route::Music
+                    }
+                }
+            };
+            let chosen_mode = self.yt_mode;
+            self.navigate(target_route, tx);
+            self.yt_mode = chosen_mode;
+            self.start_yt_download();
+            return;
+        }
         self.media_query = TextEdit::new(q);
         self.navigate(Route::Media, tx);
         self.start_search();
@@ -705,10 +1373,7 @@ impl AppState {
         self.last_searched_query = q.clone();
         self.search_empty_notice = None;
         self.selected_id = None;
-        self.thumbs.clear();
-        self.thumb_anims.clear();
-        self.thumb_loading.clear();
-        self.thumb_failed.clear();
+        self.clear_thumb_cache();
         self.lightbox_id = None;
         self.lightbox_image = None;
         self.home_search_focused = false;
@@ -904,6 +1569,9 @@ impl AppState {
             .collect();
         let mut added = 0usize;
         for it in incoming {
+            if self.results.len() >= MAX_MEDIA_RESULTS {
+                break;
+            }
             let key = providers::canonical_dedupe_key(&it.full_url);
             if existing.insert(key) {
                 self.results.push(it);
@@ -981,11 +1649,10 @@ impl AppState {
         let Some(handle) = self.app_handle.clone() else {
             return;
         };
-        if self.image_cache.is_none() {
-            if let Some(w) = &self.waker {
-                self.image_cache = Some(ImageCache::new(w.clone()));
-            }
-        }
+        self.ensure_image_cache();
+        // Prune finished abort handles so the vec stays tiny under heavy scrolling.
+        self.active_thumb_tasks.retain(|h| !h.is_finished());
+
         let seq = self.search_seq;
         let max_fetch = self.results.len().min(self.thumb_fetch_limit);
         let to_load: Vec<(String, String, bool)> = self
@@ -997,6 +1664,7 @@ impl AppState {
                     && !self.thumb_loading.contains(&it.id)
                     && !self.thumb_failed.contains(&it.id)
             })
+            .take(MAX_LIVE_THUMBS)
             .map(|it| {
                 let is_gif = it.extension.eq_ignore_ascii_case("gif");
                 (it.id.clone(), it.thumb_url.clone(), is_gif)
@@ -1010,7 +1678,9 @@ impl AppState {
             let h = handle.clone();
             let sem = thumb_sem.clone();
             let jh = self.tokio_rt.spawn(async move {
-                let _permit = sem.acquire_owned().await;
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
                 let res = cache::fetch_image_bytes(&http, &thumb_url, 8 * 1024 * 1024).await;
                 h.update_if(move |s, _| {
                     if s.search_seq != seq {
@@ -1032,19 +1702,22 @@ impl AppState {
                                     }
                                 }
                             }
+                            s.ensure_image_cache();
                             if let Some(ic) = &s.image_cache {
                                 let arc_bytes: Arc<[u8]> = bytes.into();
                                 let img = if is_gif {
                                     ic.load(arc_bytes)
                                 } else {
-                                    ic.load_scaled(arc_bytes, 220.0, 2.0)
+                                    ic.load_scaled(arc_bytes, 240.0, 2.0)
                                 };
                                 let ctrl = AnimationControl::new();
                                 if s.hovered_card_id.as_deref() != Some(id.as_str()) {
                                     ctrl.pause();
                                 }
                                 s.thumb_anims.insert(id.clone(), ctrl);
-                                s.thumbs.insert(id, img);
+                                s.thumb_loaded_at.insert(id.clone(), Instant::now());
+                                s.thumbs.insert(id.clone(), img);
+                                s.touch_and_evict_thumbs(&id);
                                 return true;
                             }
                             false
@@ -1146,9 +1819,21 @@ impl AppState {
     }
 
     pub fn close_lightbox(&mut self, tx: &mut Tx) {
+        let prev_thumb_id = self
+            .lightbox_id
+            .as_deref()
+            .and_then(|id| self.thumbs.get(id).map(|i| i.id()));
+        if let (Some(ic), Some(lb_img)) = (&self.image_cache, self.lightbox_image.take()) {
+            // Only evict if it isn't the shared thumbnail still displayed in the grid.
+            if prev_thumb_id != Some(lb_img.id()) {
+                ic.evict(lb_img.id());
+            }
+        } else {
+            self.lightbox_image = None;
+        }
         self.lightbox_id = None;
-        self.lightbox_image = None;
         self.lightbox_loading = false;
+        self.lightbox_loaded_at = None;
         self.lightbox_zoom = 1.0;
         self.lightbox_pan = (0.0, 0.0);
         self.lightbox_pan_start = None;
@@ -1788,6 +2473,7 @@ impl AppState {
                 .unwrap_or_else(|| "Site".into());
             self.config.bookmarks.push(BrowserBookmark { title, url });
             self.show_toast("Bookmarked site", false);
+            self.fetch_bookmark_favicons();
         }
         self.save_config();
     }
@@ -2101,8 +2787,27 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub fn drain_runtime_events(&mut self) -> bool {
+        self.drain_runtime_events_with_tx(None)
+    }
+
+    pub fn drain_runtime_events_with_tx(&mut self, mut tx: Option<&mut Tx>) -> bool {
         let mut changed = false;
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_anim_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
+        self.last_anim_tick = now;
+        let mut need_frame = false;
+        let mut min_wake: Option<Duration> = None;
+        let mut schedule_wake = |d: Duration| {
+            min_wake = Some(match min_wake {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        };
 
         if self.shared.watcher_active.load(Ordering::Relaxed) {
             let ppro_open = self.shared.premiere_open.load(Ordering::Relaxed);
@@ -2152,13 +2857,17 @@ impl AppState {
             || self.pin_ctx_menu.is_some()
             || self.note_ctx_menu.is_some()
             || self.note_delete_confirm.is_some()
-            || self.lightbox_id.is_some();
+            || self.lightbox_id.is_some()
+            || self.yt_log_open;
         self.shared.panel_busy.store(busy_ui, Ordering::Relaxed);
 
-        // Keep WebView2 bounds and overlay-aware visibility synchronized.
+        // Keep WebView2 bounds and overlay-aware visibility strictly synchronized
+        // (including restoring visibility as soon as any popup/menu/dialog closes!).
         if self.route == Route::Browser {
             let want_vis = self.webview_should_be_visible();
-            if !want_vis || self.webview.current_bounds() != self.browser_rect_px.get() {
+            if self.webview.is_visible() != want_vis
+                || self.webview.current_bounds() != self.browser_rect_px.get()
+            {
                 self.webview
                     .set_bounds_and_visible(self.browser_rect_px.get(), want_vis);
             }
@@ -2170,6 +2879,52 @@ impl AppState {
                 BrowserEvent::UrlChanged(url) => {
                     self.browser_current_url = url.clone();
                     self.browser_url = TextEdit::new(url);
+                }
+                BrowserEvent::OpenInTab(url) => {
+                    self.browser_url = TextEdit::new(url);
+                    self.navigate_browser();
+                }
+                BrowserEvent::LoadingChanged(loading) => {
+                    if loading {
+                        if !self.browser_loading {
+                            self.browser_progress_target = 0.10;
+                            self.browser_progress_display = 0.0;
+                            self.browser_progress_done_at = None;
+                            self.browser_loading_started_at = Some(Instant::now());
+                        }
+                        self.browser_loading = true;
+                        self.browser_error = None;
+                        self.sync_webview(self.route == Route::Browser);
+                    } else if self.browser_loading {
+                        self.finish_browser_loading();
+                    }
+                }
+                BrowserEvent::LoadProgress(p) => {
+                    self.set_browser_progress(p);
+                }
+                BrowserEvent::NavigationSucceeded => {
+                    self.finish_browser_loading();
+                    self.browser_error = None;
+                    self.sync_webview(self.route == Route::Browser);
+                }
+                BrowserEvent::NavigationError(info) => {
+                    self.finish_browser_loading();
+                    self.browser_error = Some(info);
+                    self.sync_webview(false);
+                }
+                BrowserEvent::ProcessCrashed(info) => {
+                    self.finish_browser_loading();
+                    if info.fatal {
+                        self.webview.destroy();
+                        self.browser_error = Some(info);
+                        self.sync_webview(false);
+                    } else if self.webview.allow_auto_recover() {
+                        self.show_toast("Tab recovered", false);
+                        self.webview.reload();
+                    } else {
+                        self.browser_error = Some(info);
+                        self.sync_webview(false);
+                    }
                 }
                 BrowserEvent::DownloadStarted(name) => {
                     self.show_toast(format!("Downloading {name}…"), false);
@@ -2183,8 +2938,9 @@ impl AppState {
                     self.sync_webview(self.route == Route::Browser);
                     self.toast = Some((msg, false, Instant::now()));
                 }
-                BrowserEvent::DragStarted => {
+                BrowserEvent::DragReady(path) => {
                     self.shared.dragging.store(true, Ordering::Relaxed);
+                    self.webview.start_file_drag(path);
                 }
                 BrowserEvent::DragEnded => {
                     self.shared.dragging.store(false, Ordering::Relaxed);
@@ -2193,7 +2949,6 @@ impl AppState {
                     }
                 }
                 BrowserEvent::Error(err) => {
-                    self.browser_error = Some(err.clone());
                     self.show_toast(err, true);
                 }
             }
@@ -2214,14 +2969,20 @@ impl AppState {
             .collect();
         if !bad_ids.is_empty() {
             for id in bad_ids {
-                self.thumbs.remove(&id);
+                if let Some(img) = self.thumbs.remove(&id) {
+                    if let Some(ic) = &self.image_cache {
+                        ic.evict(img.id());
+                    }
+                }
                 self.thumb_anims.remove(&id);
+                self.thumb_loaded_at.remove(&id);
+                self.thumb_last_used.remove(&id);
                 self.thumb_failed.insert(id);
             }
             changed = true;
         }
 
-        // Advance shimmer phase only when at least one card is loading or caching.
+        // Wall-clock shimmer phase (smooth at 30/60/144Hz and under CPU pressure).
         let any_busy = self.searching
             || !self.thumb_loading.is_empty()
             || self
@@ -2229,8 +2990,117 @@ impl AppState {
                 .iter()
                 .any(|it| it.cache_state == CacheState::Downloading);
         if any_busy && self.route == Route::Media {
-            self.shimmer_phase = (self.shimmer_phase + 0.045) % 1.0;
+            self.shimmer_phase = (self.shimmer_epoch.elapsed().as_secs_f32() * 0.85) % 1.0;
             changed = true;
+            need_frame = true;
+        }
+
+        // Smooth determinate browser loading bar (conservative trickle + exponential lerp + fade).
+        if self.browser_loading {
+            if let Some(started) = self.browser_loading_started_at {
+                let elapsed = started.elapsed().as_secs_f32();
+                // Gentle trickle only while stuck waiting for server headers/subresources.
+                if self.browser_progress_target < 0.28 {
+                    self.browser_progress_target =
+                        (self.browser_progress_target + dt * 0.14 * (0.28 - self.browser_progress_target))
+                            .min(0.28);
+                } else if self.browser_progress_target < 0.68 && elapsed > 0.4 {
+                    self.browser_progress_target =
+                        (self.browser_progress_target + dt * 0.08 * (0.68 - self.browser_progress_target))
+                            .min(0.68);
+                } else if self.browser_progress_target < 0.90 && elapsed > 1.0 {
+                    self.browser_progress_target =
+                        (self.browser_progress_target + dt * 0.03 * (0.90 - self.browser_progress_target))
+                            .min(0.90);
+                }
+            }
+            let prev_a = self.browser_progress_alpha;
+            let prev_p = self.browser_progress_display;
+            self.browser_progress_alpha =
+                (self.browser_progress_alpha + (1.0 - self.browser_progress_alpha) * (1.0 - (-dt * 14.0).exp()))
+                    .clamp(0.0, 1.0);
+            self.browser_progress_display +=
+                (self.browser_progress_target - self.browser_progress_display)
+                    * (1.0 - (-dt * 9.5).exp());
+            if (self.browser_progress_alpha - prev_a).abs() > 0.0005
+                || (self.browser_progress_display - prev_p).abs() > 0.0005
+            {
+                changed = true;
+            }
+            need_frame = true;
+        } else if self.browser_progress_alpha > 0.004 {
+            // Smoothly finish to 100%, pause ~140ms so users see completion, then fade out.
+            let prev_a = self.browser_progress_alpha;
+            let prev_p = self.browser_progress_display;
+            self.browser_progress_display +=
+                (1.0 - self.browser_progress_display) * (1.0 - (-dt * 18.0).exp());
+            let hold_done = self
+                .browser_progress_done_at
+                .map(|at| at.elapsed() >= Duration::from_millis(140))
+                .unwrap_or(true);
+            if hold_done && self.browser_progress_display >= 0.96 {
+                self.browser_progress_alpha =
+                    (self.browser_progress_alpha - dt * 3.8).max(0.0);
+                if self.browser_progress_alpha <= 0.004 {
+                    self.browser_progress_alpha = 0.0;
+                    self.browser_progress_display = 0.0;
+                    self.browser_progress_target = 0.0;
+                    self.browser_progress_done_at = None;
+                }
+            }
+            if (self.browser_progress_alpha - prev_a).abs() > 0.0005
+                || (self.browser_progress_display - prev_p).abs() > 0.0005
+                || self.browser_progress_alpha == 0.0
+            {
+                changed = true;
+            }
+            if self.browser_progress_alpha > 0.004 {
+                need_frame = true;
+            }
+        }
+
+        // Prune completed thumbnail fade-ins (220ms ease-out).
+        if !self.thumb_loaded_at.is_empty() {
+            self.thumb_loaded_at
+                .retain(|_, at| at.elapsed() < Duration::from_millis(260));
+            if !self.thumb_loaded_at.is_empty() && self.route == Route::Media {
+                changed = true;
+                need_frame = true;
+            }
+        }
+        // Automatically fetch previews for newly filtered fonts while browsing Fonts.
+        if self.route == Route::Fonts {
+            let sig = format!("{:?}|{}", self.font_category, self.font_search.text.trim());
+            if sig != self.font_last_preview_sig {
+                self.font_last_preview_sig = sig;
+                self.ensure_visible_font_previews();
+            }
+        }
+
+        // Prune completed font preview fade-ins (240ms ease-out).
+        if !self.font_preview_loaded_at.is_empty() {
+            self.font_preview_loaded_at
+                .retain(|_, at| at.elapsed() < Duration::from_millis(280));
+            if !self.font_preview_loaded_at.is_empty() && self.route == Route::Fonts {
+                changed = true;
+                need_frame = true;
+            }
+        }
+        if let Some(sp_at) = self.font_specimen_loaded_at {
+            if sp_at.elapsed() < Duration::from_millis(280) {
+                changed = true;
+                need_frame = true;
+            } else {
+                self.font_specimen_loaded_at = None;
+            }
+        }
+        if let Some(lb_at) = self.lightbox_loaded_at {
+            if lb_at.elapsed() < Duration::from_millis(260) {
+                changed = true;
+                need_frame = true;
+            } else {
+                self.lightbox_loaded_at = None;
+            }
         }
 
         if !self.cached_flash.is_empty() {
@@ -2238,23 +3108,180 @@ impl AppState {
                 .retain(|_, at| at.elapsed() < Duration::from_secs(2));
             if !self.cached_flash.is_empty() || changed {
                 changed = true;
+                if !self.cached_flash.is_empty() {
+                    need_frame = true;
+                }
             }
         }
 
+        // Toast animation lifecycle:
+        // 0..420ms: smooth slide-up + fade-in
+        // 420..2680ms: resting timer (0 CPU; wakes right on time for exit!)
+        // 2680..3000ms: smooth fade-out + slight slide-down
         if let Some((_, _, at)) = self.toast {
             let elapsed = at.elapsed();
-            if elapsed >= Duration::from_secs(3) {
+            let ms = elapsed.as_millis();
+            if ms >= 3000 {
                 self.toast = None;
                 changed = true;
-            } else if elapsed < Duration::from_millis(850) {
+            } else if ms < 450 || ms >= 2650 {
                 changed = true;
+                need_frame = true;
+            } else {
+                schedule_wake(Duration::from_millis((2680 - ms as u64).max(16)));
             }
         }
 
         if let Some((tab, since)) = self.nav_hold {
-            if self.nav_lifted != Some(tab) && since.elapsed() >= Duration::from_millis(1000) {
-                self.nav_lifted = Some(tab);
+            let el = since.elapsed();
+            if self.nav_lifted != Some(tab) {
+                if el >= Duration::from_millis(1000) {
+                    self.nav_lifted = Some(tab);
+                    changed = true;
+                } else {
+                    schedule_wake(Duration::from_millis(1000) - el);
+                }
+            }
+        }
+
+        // Sync live audio playback snapshot for smooth 60fps row-background & bottom-bar sweep.
+        let prev_status = self.audio_snap.status.clone();
+        let prev_id = self.audio_snap.active_id.clone();
+        let prev_err = self.audio_snap.error.clone();
+        let prev_frac = self.audio_snap.progress_frac();
+        let next_snap = self.audio_player.snapshot();
+        if next_snap.status != prev_status
+            || next_snap.active_id != prev_id
+            || next_snap.error != prev_err
+        {
+            if let Some(err) = &next_snap.error {
+                self.show_toast(err.clone(), true);
+            }
+            if prev_status != PlaybackStatus::Idle && next_snap.status == PlaybackStatus::Idle {
+                if let Some(pid) = prev_id.clone() {
+                    let final_frac = if next_snap.ended_naturally { 1.0 } else { prev_frac };
+                    self.sfx_fade = Some((pid, final_frac, Instant::now()));
+                    need_frame = true;
+                }
+            } else if next_snap.status == PlaybackStatus::Playing {
+                self.sfx_fade = None;
+            }
+            self.audio_snap = next_snap;
+            changed = true;
+        } else if next_snap.status == PlaybackStatus::Playing {
+            self.audio_snap = next_snap;
+            if matches!(self.route, Route::Sfx | Route::Music | Route::Video) {
                 changed = true;
+                need_frame = true;
+            } else {
+                schedule_wake(Duration::from_millis(120));
+            }
+        }
+
+        // Smooth fade-out timer for the SFX progress bar after a sound finishes or stops.
+        if let Some((_, frac, ended_at)) = self.sfx_fade.as_ref() {
+            let hold = if *frac >= 0.995 { 0.12 } else { 0.0 };
+            let total = hold + 0.48;
+            if ended_at.elapsed().as_secs_f32() >= total {
+                self.sfx_fade = None;
+                changed = true;
+            } else if matches!(self.route, Route::Sfx | Route::Music | Route::Video) {
+                changed = true;
+                need_frame = true;
+            } else {
+                schedule_wake(Duration::from_millis(40));
+            }
+        }
+
+        // Smooth yt-dlp waveform progress lerp & continuous wave ripple while active.
+        if self.yt_busy || self.yt_installing {
+            let target = if self.yt_installing {
+                self.yt_install_progress
+            } else {
+                self.yt_progress_target
+            };
+            self.yt_progress_display += (target - self.yt_progress_display)
+                * (1.0 - (-dt * 8.5).exp());
+            if matches!(self.route, Route::Music | Route::Video) {
+                changed = true;
+                need_frame = true;
+            }
+        } else if (self.yt_progress_display - self.yt_progress_target).abs() > 0.002 {
+            self.yt_progress_display += (self.yt_progress_target - self.yt_progress_display)
+                * (1.0 - (-dt * 12.0).exp());
+            if (self.yt_progress_display - self.yt_progress_target).abs() <= 0.002 {
+                self.yt_progress_display = self.yt_progress_target;
+            }
+            changed = true;
+            need_frame = true;
+        }
+
+        if let Some(copied_at) = self.yt_log_copied_at {
+            let ms = copied_at.elapsed().as_millis();
+            if ms >= 1600 {
+                self.yt_log_copied_at = None;
+                changed = true;
+            } else {
+                schedule_wake(Duration::from_millis((1600 - ms as u64).max(16)));
+            }
+        }
+        if let Some(copied_at) = self.yt_err_copied_at {
+            let ms = copied_at.elapsed().as_millis();
+            if ms >= 1600 {
+                self.yt_err_copied_at = None;
+                changed = true;
+            } else {
+                schedule_wake(Duration::from_millis((1600 - ms as u64).max(16)));
+            }
+        }
+
+        // Drive smooth top search bar trailing-button morph on route switches.
+        let target_w = Self::search_trailing_target_w(self.route);
+        let morph_elapsed = self.route_changed_at.elapsed().as_secs_f32();
+        if morph_elapsed < 0.24 {
+            let t = (morph_elapsed / 0.24).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            self.search_morph_cur_w =
+                self.search_morph_from_w + (target_w - self.search_morph_from_w) * ease;
+            changed = true;
+            need_frame = true;
+        } else if (self.search_morph_cur_w - target_w).abs() > 0.25 {
+            self.search_morph_cur_w = target_w;
+            changed = true;
+        }
+
+        // Drive hero-lerp item info modal open/close animation and copied badge timer.
+        if let Some(modal) = self.item_info_dialog.as_mut() {
+            if let Some(closing_at) = modal.closing_at {
+                if closing_at.elapsed().as_secs_f32() >= 0.20 {
+                    self.item_info_dialog = None;
+                    changed = true;
+                } else {
+                    changed = true;
+                    need_frame = true;
+                }
+            } else {
+                if modal.opened_at.elapsed().as_secs_f32() < 0.30 {
+                    changed = true;
+                    need_frame = true;
+                }
+                if let Some((_, cat)) = modal.copied_field {
+                    let ms = cat.elapsed().as_millis();
+                    if ms >= 1500 {
+                        modal.copied_field = None;
+                        changed = true;
+                    } else {
+                        schedule_wake(Duration::from_millis((1500 - ms as u64).max(16)));
+                    }
+                }
+            }
+        }
+
+        if let Some(tx) = tx.as_deref_mut() {
+            if need_frame {
+                tx.wake_after(Duration::ZERO);
+            } else if let Some(d) = min_wake {
+                tx.wake_after(d);
             }
         }
 
@@ -2272,8 +3299,16 @@ impl AppState {
             self.open_overlay = None;
         } else {
             self.open_overlay = Some(key.to_string());
+            self.ac_list_hovered = false;
+            self.browser_url_focused = false;
         }
         if self.route == Route::Browser {
+            self.sync_webview(true);
+        }
+    }
+
+    pub fn close_overlay(&mut self) {
+        if self.open_overlay.take().is_some() && self.route == Route::Browser {
             self.sync_webview(true);
         }
     }
@@ -2286,5 +3321,1650 @@ impl AppState {
         if let Err(e) = cache::reveal_file_sync(&PathBuf::from(path)) {
             self.show_toast(e, true);
         }
+    }
+
+    // ---- Shared tool environment detection (FFmpeg / Python rembg / yt-dlp) ----
+    pub fn ensure_tool_probes(&mut self) {
+        if self.vc_ffmpeg.is_some() && self.rmbg_python.is_some() && self.yt_bin.is_some() {
+            self.tools_probe_done = true;
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let need_ff = self.vc_ffmpeg.is_none();
+        let need_py = self.rmbg_python.is_none();
+        let need_yt = self.yt_bin.is_none();
+        let root_opt = self.config.override_root_opt().map(String::from);
+        self.tokio_rt.spawn_blocking(move || {
+            let ff = if need_ff { video_convert::detect_ffmpeg() } else { None };
+            let py = if need_py { removebg::detect_rembg_python() } else { None };
+            let yt = if need_yt { ytdlp::detect_ytdlp(root_opt.as_deref()) } else { None };
+            handle.update_if(move |s, _| {
+                s.tools_probe_done = true;
+                let mut ch = true;
+                if let Some((f, fp)) = ff {
+                    s.vc_ffmpeg = Some(f);
+                    s.vc_ffprobe = fp;
+                    ch = true;
+                }
+                if let Some(p) = py {
+                    s.rmbg_python = Some(p);
+                    ch = true;
+                }
+                if let Some(y) = yt {
+                    s.yt_bin = Some(y);
+                    ch = true;
+                }
+                ch
+            });
+        });
+    }
+
+    // ---- Google Fonts Downloader ----
+    pub fn ensure_font_catalog(&mut self) {
+        if self.font_catalog_loaded || self.font_catalog_loading {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.font_catalog_loading = true;
+        let http = self.http.clone();
+        let root = self.config.override_root_opt().map(String::from);
+        self.tokio_rt.spawn(async move {
+            let res = fonts::load_catalog(&http, root.as_deref()).await;
+            handle.update_if(move |s, _| {
+                s.font_catalog_loading = false;
+                match res {
+                    Ok(list) if !list.is_empty() => {
+                        s.font_catalog = list;
+                        s.font_catalog_loaded = true;
+                        s.font_error = None;
+                        s.ensure_visible_font_previews();
+                        s.ensure_font_specimen();
+                    }
+                    Ok(_) => {
+                        s.font_catalog_loaded = true;
+                    }
+                    Err(e) => {
+                        s.font_catalog_loaded = true;
+                        s.font_error = Some(e);
+                    }
+                }
+                true
+            });
+        });
+    }
+
+    pub fn filtered_fonts(&self) -> Vec<&FontFamily> {
+        let q = self.font_search.text.trim().to_ascii_lowercase();
+        let mut out: Vec<&FontFamily> = self
+            .font_catalog
+            .iter()
+            .filter(|f| self.font_category.matches(&f.category))
+            .filter(|f| q.is_empty() || f.family.to_ascii_lowercase().contains(&q))
+            .collect();
+        if !q.is_empty() {
+            out.sort_by_key(|f| {
+                let low = f.family.to_ascii_lowercase();
+                if low == q {
+                    0u8
+                } else if low.starts_with(&q) {
+                    1u8
+                } else {
+                    2u8
+                }
+            });
+        }
+        out.truncate(80);
+        out
+    }
+
+    pub fn select_font(&mut self, family: &str) {
+        self.font_selected = Some(family.to_string());
+        self.font_error = None;
+        self.font_last_dir = None;
+        self.font_last_count = 0;
+        self.font_last_installed = 0;
+        if let Some(f) = self.font_catalog.iter().find(|x| x.family == family) {
+            let defaults: Vec<u16> = f
+                .weights
+                .iter()
+                .copied()
+                .filter(|w| matches!(w, 400 | 500 | 600 | 700))
+                .collect();
+            self.font_weights_selected = if defaults.is_empty() {
+                f.weights.clone()
+            } else {
+                defaults
+            };
+            self.font_specimen_weight = if f.weights.contains(&400) {
+                400
+            } else {
+                f.weights.first().copied().unwrap_or(400)
+            };
+            if !f.has_italic {
+                self.font_include_italic = false;
+                self.font_specimen_italic = false;
+            }
+        }
+        self.ensure_font_specimen();
+    }
+
+    pub fn toggle_font_weight(&mut self, weight: u16) {
+        if let Some(pos) = self.font_weights_selected.iter().position(|&w| w == weight) {
+            if self.font_weights_selected.len() > 1 {
+                self.font_weights_selected.remove(pos);
+            }
+        } else {
+            self.font_weights_selected.push(weight);
+            self.font_weights_selected.sort_unstable();
+        }
+        self.font_specimen_weight = weight;
+        self.ensure_font_specimen();
+    }
+
+    pub fn ensure_visible_font_previews(&mut self) {
+        let names: Vec<String> = self
+            .filtered_fonts()
+            .into_iter()
+            .take(36)
+            .map(|f| f.family.clone())
+            .collect();
+        self.ensure_font_previews(&names);
+    }
+
+    pub fn ensure_font_previews(&mut self, families: &[String]) {
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let root_opt = self.config.override_root_opt().map(String::from);
+        let sem = self.font_preview_sem.clone();
+
+        for family in families {
+            if self.font_previews.contains_key(family)
+                || self.font_preview_loading.contains(family)
+                || self.font_preview_failed.contains(family)
+            {
+                continue;
+            }
+            let pref_weight = self
+                .font_catalog
+                .iter()
+                .find(|f| f.family == *family)
+                .map(|f| {
+                    if f.weights.contains(&400) {
+                        400
+                    } else {
+                        f.weights.first().copied().unwrap_or(400)
+                    }
+                })
+                .unwrap_or(400);
+
+            self.font_preview_loading.insert(family.clone());
+            let fam = family.clone();
+            let http = self.http.clone();
+            let h = handle.clone();
+            let sem_c = sem.clone();
+            let root_c = root_opt.clone();
+
+            self.tokio_rt.spawn(async move {
+                let Ok(_permit) = sem_c.acquire_owned().await else {
+                    return;
+                };
+                let res = fonts::fetch_and_render_preview(
+                    &http,
+                    &fam,
+                    pref_weight,
+                    false,
+                    44, // 2× crisp raster for ~22pt visual specimen name
+                    &fam,
+                    root_c.as_deref(),
+                )
+                .await;
+                h.update_if(move |s, _| {
+                    s.font_preview_loading.remove(&fam);
+                    match res {
+                        Ok((png, pw, ph)) => {
+                            s.ensure_image_cache();
+                            if let Some(ic) = &s.image_cache {
+                                let arc: Arc<[u8]> = png.into();
+                                let img = ic.load(arc);
+                                s.font_previews.insert(fam.clone(), (img, pw, ph));
+                                s.font_preview_loaded_at.insert(fam, Instant::now());
+                                return true;
+                            }
+                            false
+                        }
+                        Err(_) => {
+                            s.font_preview_failed.insert(fam);
+                            false
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    pub fn ensure_font_specimen(&mut self) {
+        let Some(family) = self.font_selected.clone() else {
+            return;
+        };
+        let weight = self.font_specimen_weight;
+        let italic = self.font_specimen_italic;
+        const SAMPLE: &str = "The quick brown fox jumps over the lazy dog";
+        let key = fonts::preview_cache_key(&family, weight, italic, 32, SAMPLE);
+        if self.font_specimen.as_ref().is_some_and(|(k, _, _, _)| *k == key)
+            || self.font_specimen_loading.as_deref() == Some(key.as_str())
+        {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.font_specimen_loading = Some(key.clone());
+        let http = self.http.clone();
+        let root_opt = self.config.override_root_opt().map(String::from);
+        self.tokio_rt.spawn(async move {
+            let res = fonts::fetch_and_render_preview(
+                &http,
+                &family,
+                weight,
+                italic,
+                32,
+                SAMPLE,
+                root_opt.as_deref(),
+            )
+            .await;
+            handle.update_if(move |s, _| {
+                if s.font_specimen_loading.as_deref() != Some(key.as_str()) {
+                    return false;
+                }
+                s.font_specimen_loading = None;
+                if let Ok((png, pw, ph)) = res {
+                    s.ensure_image_cache();
+                    if let Some(ic) = &s.image_cache {
+                        let arc: Arc<[u8]> = png.into();
+                        let img = ic.load(arc);
+                        s.font_specimen = Some((key, img, pw, ph));
+                        s.font_specimen_loaded_at = Some(Instant::now());
+                        return true;
+                    }
+                }
+                false
+            });
+        });
+    }
+
+    pub fn download_selected_font(&mut self, install_after: bool) {
+        if self.font_downloading {
+            return;
+        }
+        let Some(family) = self.font_selected.clone() else {
+            return;
+        };
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let weights = if self.font_weights_selected.is_empty() {
+            vec![400]
+        } else {
+            self.font_weights_selected.clone()
+        };
+        let italic = self.font_include_italic;
+        let fmt = if install_after { FontFormat::Ttf } else { self.font_format };
+        let http = self.http.clone();
+        let root = self.config.override_root_opt().map(String::from);
+
+        self.font_downloading = true;
+        self.font_progress = 0.05;
+        self.font_progress_label = family.clone();
+        self.font_error = None;
+
+        self.tokio_rt.spawn(async move {
+            let h_prog = handle.clone();
+            let res = fonts::download_font_family(
+                &http,
+                &family,
+                &weights,
+                italic,
+                fmt,
+                root.as_deref(),
+                install_after,
+                move |frac, label| {
+                    h_prog.update_if(move |s, _| {
+                        s.font_progress = frac;
+                        s.font_progress_label = label;
+                        true
+                    });
+                },
+            )
+            .await;
+
+            handle.update_if(move |s, _| {
+                s.font_downloading = false;
+                match res {
+                    Ok((dir, files, installed)) => {
+                        s.font_progress = 1.0;
+                        s.font_last_dir = Some(dir);
+                        s.font_last_count = files.len();
+                        s.font_last_installed = installed;
+                        if install_after && installed > 0 {
+                            s.show_toast(format!("Installed {installed} font files"), false);
+                        } else {
+                            s.show_toast(format!("Downloaded {} files", files.len()), false);
+                        }
+                    }
+                    Err(e) => {
+                        s.font_error = Some(e.clone());
+                        s.show_toast(e, true);
+                    }
+                }
+                true
+            });
+        });
+    }
+
+    // ---- Remove BG ----
+    pub fn pick_rmbg_image(&mut self) {
+        let owner = win32::find_self_window();
+        let Some(path) = win32::pick_image_file(owner) else {
+            return;
+        };
+        self.load_rmbg_input(path);
+    }
+
+    pub fn load_rmbg_input(&mut self, path: PathBuf) {
+        self.rmbg_input_path = Some(path.clone());
+        self.rmbg_output_path = None;
+        self.rmbg_output_image = None;
+        self.rmbg_output_dims = None;
+        self.rmbg_output_size = None;
+        self.rmbg_show_after = false;
+        self.rmbg_error = None;
+        self.rmbg_last_engine = None;
+
+        if let Ok(bytes) = std::fs::read(&path) {
+            self.rmbg_input_dims = cache::sniff_image_dimensions(&bytes);
+            self.ensure_image_cache();
+            if let Some(ic) = &self.image_cache {
+                let arc: Arc<[u8]> = bytes.into();
+                self.rmbg_input_image = Some(ic.load_scaled(arc, 640.0, 2.0));
+            }
+        }
+        self.ensure_tool_probes();
+    }
+
+    pub fn run_rmbg(&mut self) {
+        if self.rmbg_busy {
+            return;
+        }
+        let Some(input) = self.rmbg_input_path.clone() else {
+            return;
+        };
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let opts = RemoveBgOptions {
+            engine: self.rmbg_engine,
+            threshold: self.rmbg_threshold,
+            feather: self.rmbg_feather,
+            trim: self.rmbg_trim,
+            fill: self.rmbg_fill,
+        };
+        let py = self.rmbg_python.clone();
+        let ff = self.vc_ffmpeg.clone();
+        let root = self.config.override_root_opt().map(String::from);
+
+        self.rmbg_busy = true;
+        self.rmbg_error = None;
+
+        self.tokio_rt.spawn(async move {
+            let res = removebg::remove_background(
+                &input,
+                opts,
+                py.as_deref(),
+                ff.as_deref(),
+                root.as_deref(),
+            )
+            .await;
+
+            let img_bytes = match &res {
+                Ok(ok) => tokio::fs::read(&ok.output_path).await.ok(),
+                Err(_) => None,
+            };
+
+            handle.update_if(move |s, _| {
+                s.rmbg_busy = false;
+                match res {
+                    Ok(ok) => {
+                        s.rmbg_output_path = Some(ok.output_path);
+                        s.rmbg_output_dims = Some((ok.width, ok.height));
+                        s.rmbg_output_size = Some(ok.byte_size);
+                        s.rmbg_last_engine = Some(ok.engine_used);
+                        s.rmbg_show_after = true;
+                        s.ensure_image_cache();
+                        if let (Some(bytes), Some(ic)) = (img_bytes, s.image_cache.as_ref()) {
+                            let arc: Arc<[u8]> = bytes.into();
+                            s.rmbg_output_image = Some(ic.load_scaled(arc, 640.0, 2.0));
+                        }
+                        s.show_toast(format!("Background removed ({})", ok.engine_used), false);
+                    }
+                    Err(e) => {
+                        s.rmbg_error = Some(e.clone());
+                        s.show_toast(e, true);
+                    }
+                }
+                true
+            });
+        });
+    }
+
+    // ---- Video Converter ----
+    pub fn pick_vc_files(&mut self) {
+        let owner = win32::find_self_window();
+        let paths = win32::pick_video_files(owner);
+        if paths.is_empty() {
+            return;
+        }
+        self.ensure_tool_probes();
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        for path in paths {
+            if self.vc_files.iter().any(|f| f.path == path) {
+                continue;
+            }
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            self.vc_files.push(VideoQueueItem {
+                path: path.clone(),
+                probe: MediaProbe {
+                    byte_size: size,
+                    ..Default::default()
+                },
+                output_path: None,
+                output_size: None,
+                error: None,
+                done: false,
+            });
+            let fp = self.vc_ffprobe.clone();
+            let h = handle.clone();
+            self.tokio_rt.spawn(async move {
+                let probe = video_convert::probe_media(fp.as_deref(), &path).await;
+                h.update_if(move |s, _| {
+                    if let Some(it) = s.vc_files.iter_mut().find(|f| f.path == path) {
+                        it.probe = probe;
+                        return true;
+                    }
+                    false
+                });
+            });
+        }
+        self.vc_error = None;
+    }
+
+    pub fn remove_vc_file(&mut self, idx: usize) {
+        if !self.vc_busy && idx < self.vc_files.len() {
+            self.vc_files.remove(idx);
+        }
+    }
+
+    pub fn clear_vc_files(&mut self) {
+        if !self.vc_busy {
+            self.vc_files.clear();
+            self.vc_progress = 0.0;
+            self.vc_speed = None;
+            self.vc_error = None;
+        }
+    }
+
+    pub fn cancel_vc_convert(&mut self) {
+        self.vc_cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn start_vc_convert(&mut self) {
+        if self.vc_busy || self.vc_files.is_empty() {
+            return;
+        }
+        let Some(ffmpeg) = self.vc_ffmpeg.clone() else {
+            self.vc_error = Some("FFmpeg not found".into());
+            self.show_toast("FFmpeg not found", true);
+            return;
+        };
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let opts = ConvertOptions {
+            format: self.vc_format,
+            codec: self.vc_codec,
+            resolution: self.vc_resolution,
+            quality: self.vc_quality,
+            fps: self.vc_fps,
+            mute: self.vc_mute,
+        };
+        let root = self.config.override_root_opt().map(String::from);
+        let jobs: Vec<(usize, PathBuf, f64)> = self
+            .vc_files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i, f.path.clone(), f.probe.duration_secs))
+            .collect();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.vc_cancel = cancel.clone();
+        self.vc_busy = true;
+        self.vc_progress = 0.0;
+        self.vc_speed = None;
+        self.vc_active_idx = 0;
+        self.vc_error = None;
+        for f in &mut self.vc_files {
+            f.done = false;
+            f.error = None;
+            f.output_path = None;
+            f.output_size = None;
+        }
+
+        self.tokio_rt.spawn(async move {
+            let total = jobs.len().max(1) as f32;
+            let mut ok_count = 0usize;
+            for (idx, path, dur) in jobs {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let out_path = video_convert::output_path_for(&path, opts.format, root.as_deref());
+                let h_prog = handle.clone();
+                let res = video_convert::run_conversion(
+                    &ffmpeg,
+                    &path,
+                    &out_path,
+                    &opts,
+                    dur,
+                    cancel.clone(),
+                    move |frac, speed| {
+                        let overall = (idx as f32 + frac) / total;
+                        h_prog.update_if(move |s, _| {
+                            s.vc_active_idx = idx;
+                            s.vc_progress = overall;
+                            s.vc_speed = speed;
+                            true
+                        });
+                    },
+                )
+                .await;
+
+                match res {
+                    Ok(size) => {
+                        ok_count += 1;
+                        let op = out_path.clone();
+                        handle.update_if(move |s, _| {
+                            if let Some(it) = s.vc_files.get_mut(idx) {
+                                it.done = true;
+                                it.output_path = Some(op);
+                                it.output_size = Some(size);
+                                it.error = None;
+                                return true;
+                            }
+                            false
+                        });
+                    }
+                    Err(e) => {
+                        let cancelled = e == "Cancelled";
+                        handle.update_if(move |s, _| {
+                            if let Some(it) = s.vc_files.get_mut(idx) {
+                                it.error = if cancelled { None } else { Some(e.clone()) };
+                            }
+                            if !cancelled {
+                                s.vc_error = Some(e);
+                            }
+                            true
+                        });
+                        if cancelled {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let was_cancelled = cancel.load(Ordering::Relaxed);
+            handle.update_if(move |s, _| {
+                s.vc_busy = false;
+                s.vc_speed = None;
+                if was_cancelled {
+                    s.show_toast("Conversion cancelled", false);
+                } else if ok_count > 0 {
+                    s.vc_progress = 1.0;
+                    s.show_toast(format!("Converted {ok_count} file(s)"), false);
+                }
+                true
+            });
+        });
+    }
+
+    // ---- SFX Grabber (Myinstants) ----
+    pub fn start_sfx_search(&mut self, load_more: bool) {
+        if load_more {
+            if self.sfx_loading || self.sfx_loading_more || !self.sfx_has_more {
+                return;
+            }
+            self.sfx_loading_more = true;
+            self.sfx_page = self.sfx_page.saturating_add(1);
+        } else {
+            self.sfx_search_seq = self.sfx_search_seq.wrapping_add(1);
+            self.sfx_last_query = self.sfx_query.text.trim().to_string();
+            self.sfx_page = 1;
+            self.sfx_loading = true;
+            self.sfx_loading_more = false;
+            self.sfx_has_more = false;
+            self.sfx_error = None;
+            self.sfx_loaded_once = true;
+        }
+        let seq = self.sfx_search_seq;
+        let query = self.sfx_last_query.clone();
+        let page = self.sfx_page;
+        let http = self.http.clone();
+        let root_opt = self.config.override_root_opt().map(String::from);
+        let Some(handle) = self.app_handle.clone() else {
+            self.sfx_loading = false;
+            self.sfx_loading_more = false;
+            return;
+        };
+
+        self.tokio_rt.spawn(async move {
+            let mut res = sfx::search_myinstants(&http, &query, page).await;
+            if let Ok((ref mut items, _)) = res {
+                sfx::hydrate_cached_metadata(items, root_opt.as_deref());
+            }
+            handle.update_if(move |s, _| {
+                if s.sfx_search_seq != seq {
+                    return false;
+                }
+                s.sfx_loading = false;
+                s.sfx_loading_more = false;
+                match res {
+                    Ok((items, has_more)) => {
+                        s.sfx_error = None;
+                        s.sfx_has_more = has_more;
+                        if load_more {
+                            let existing: HashSet<String> =
+                                s.sfx_results.iter().map(|i| i.mp3_url.clone()).collect();
+                            for it in items {
+                                if !existing.contains(&it.mp3_url) {
+                                    s.sfx_results.push(it);
+                                }
+                            }
+                        } else {
+                            s.sfx_results = items;
+                        }
+                    }
+                    Err(e) => {
+                        s.sfx_error = Some(e);
+                        s.sfx_has_more = false;
+                    }
+                }
+                true
+            });
+        });
+    }
+
+    /// Returns `(progress_frac, opacity)` for an SFX item's progress bar (live or fading out).
+    pub fn sfx_display_progress(&self, id: &str) -> (f32, f32) {
+        if self.audio_snap.is_active(id) {
+            return (self.audio_snap.progress_frac(), 1.0);
+        }
+        if let Some((fid, frac, ended_at)) = &self.sfx_fade {
+            if fid == id {
+                let elapsed = ended_at.elapsed().as_secs_f32();
+                let hold = if *frac >= 0.995 { 0.12 } else { 0.0 };
+                let fade_dur = 0.48;
+                if elapsed <= hold {
+                    return (*frac, 1.0);
+                }
+                let t = ((elapsed - hold) / fade_dur).clamp(0.0, 1.0);
+                // Smooth cubic ease-out dissolve.
+                let alpha = (1.0 - t).powi(3);
+                return (*frac, alpha);
+            }
+        }
+        (0.0, 0.0)
+    }
+
+    #[allow(dead_code)]
+    pub fn stop_audio(&mut self) {
+        if self.audio_snap.status != PlaybackStatus::Idle {
+            if let Some(pid) = self.audio_snap.active_id.clone() {
+                self.sfx_fade = Some((pid, self.audio_snap.progress_frac(), Instant::now()));
+            }
+            self.audio_snap.status = PlaybackStatus::Idle;
+            self.audio_snap.active_id = None;
+            self.audio_snap.ended_naturally = false;
+            self.audio_player.stop();
+        }
+    }
+
+    /// Synchronously resolves an SFX file for OS drag-out, caching & SHA-256 hashing on demand
+    /// so even the very first drag of an uncached sound succeeds with a real local MP3 file.
+    pub fn cache_sfx_for_drag_sync(&self, item: &SfxItem) -> Option<std::path::PathBuf> {
+        if let Some(p) = item.saved_path.as_ref().filter(|p| p.is_file()) {
+            return Some(p.clone());
+        }
+        if let Some(p) = item.cached_path.as_ref().filter(|p| p.is_file()) {
+            return Some(p.clone());
+        }
+        let root_opt = self.config.override_root_opt().map(String::from);
+        if let Some((p, size, dur, sha)) =
+            sfx::lookup_sfx_cached_sync(&item.mp3_url, &item.title, root_opt.as_deref())
+        {
+            if let Some(handle) = self.app_handle.clone() {
+                let id = item.id.clone();
+                let pc = p.clone();
+                self.tokio_rt.spawn(async move {
+                    handle.update_if(move |s, _| {
+                        if let Some(it) = s.sfx_results.iter_mut().find(|x| x.id == id) {
+                            it.cached_path = Some(pc);
+                            it.byte_size = Some(size);
+                            if dur.is_some() {
+                                it.duration_ms = dur;
+                            }
+                            it.sha256 = Some(sha);
+                            return true;
+                        }
+                        false
+                    });
+                });
+            }
+            return Some(p);
+        }
+
+        let http = self.http.clone();
+        let url = item.mp3_url.clone();
+        let title = item.title.clone();
+        let res = self.tokio_rt.block_on(async move {
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                sfx::ensure_sfx_cached(&http, &url, &title, root_opt.as_deref()),
+            )
+            .await
+        });
+
+        match res {
+            Ok(Ok((p, size, dur, sha))) => {
+                if let Some(handle) = self.app_handle.clone() {
+                    let id = item.id.clone();
+                    let pc = p.clone();
+                    self.tokio_rt.spawn(async move {
+                        handle.update_if(move |s, _| {
+                            if let Some(it) = s.sfx_results.iter_mut().find(|x| x.id == id) {
+                                it.cached_path = Some(pc);
+                                it.byte_size = Some(size);
+                                if dur.is_some() {
+                                    it.duration_ms = dur;
+                                }
+                                it.sha256 = Some(sha);
+                                return true;
+                            }
+                            false
+                        });
+                    });
+                }
+                Some(p)
+            }
+            _ => {
+                if let Some(handle) = self.app_handle.clone() {
+                    self.tokio_rt.spawn(async move {
+                        handle.update_if(move |s, _| {
+                            s.show_toast("Failed to cache sound for drag", true);
+                            true
+                        });
+                    });
+                }
+                None
+            }
+        }
+    }
+
+    pub fn toggle_sfx_play(&mut self, id: &str) {
+        if self.audio_snap.active_id.as_deref() == Some(id) {
+            match self.audio_snap.status {
+                PlaybackStatus::Playing => {
+                    self.audio_player.pause();
+                    return;
+                }
+                PlaybackStatus::Paused => {
+                    self.sfx_fade = None;
+                    self.audio_player.resume();
+                    return;
+                }
+                PlaybackStatus::Idle => {}
+            }
+        }
+
+        let Some(item) = self.sfx_results.iter().find(|it| it.id == id).cloned() else {
+            return;
+        };
+        let root_opt = self.config.override_root_opt().map(String::from);
+        if let Some((path, size, dur, sha)) =
+            sfx::lookup_sfx_cached_sync(&item.mp3_url, &item.title, root_opt.as_deref())
+        {
+            if let Some(it) = self.sfx_results.iter_mut().find(|x| x.id == id) {
+                it.cached_path = Some(path.clone());
+                it.byte_size = Some(size);
+                if dur.is_some() {
+                    it.duration_ms = dur;
+                }
+                it.sha256 = Some(sha);
+            }
+            self.sfx_fade = None;
+            self.audio_player.play(item.id, path, dur.or(item.duration_ms));
+            return;
+        }
+        if self.sfx_fetching_id.as_deref() == Some(id) {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.sfx_fetching_id = Some(id.to_string());
+        self.sfx_pending_play_id = Some(id.to_string());
+        let http = self.http.clone();
+        self.tokio_rt.spawn(async move {
+            let res = sfx::ensure_sfx_cached(&http, &item.mp3_url, &item.title, root_opt.as_deref()).await;
+            handle.update_if(move |s, _| {
+                if s.sfx_fetching_id.as_deref() == Some(item.id.as_str()) {
+                    s.sfx_fetching_id = None;
+                }
+                let want_play = s.sfx_pending_play_id.as_deref() == Some(item.id.as_str());
+                if want_play {
+                    s.sfx_pending_play_id = None;
+                }
+                match res {
+                    Ok((path, size, dur, sha)) => {
+                        if let Some(it) = s.sfx_results.iter_mut().find(|x| x.id == item.id) {
+                            it.cached_path = Some(path.clone());
+                            it.byte_size = Some(size);
+                            if dur.is_some() {
+                                it.duration_ms = dur;
+                            }
+                            it.sha256 = Some(sha);
+                        }
+                        if want_play {
+                            s.sfx_fade = None;
+                            s.audio_player.play(item.id, path, dur);
+                        }
+                    }
+                    Err(e) => {
+                        s.show_toast(e, true);
+                    }
+                }
+                true
+            });
+        });
+    }
+
+    pub fn save_sfx_item(&mut self, id: &str) {
+        let Some(item) = self.sfx_results.iter().find(|it| it.id == id).cloned() else {
+            return;
+        };
+        let root_opt = self.config.override_root_opt().map(String::from);
+        if let Some((cached, size, dur, sha)) =
+            sfx::lookup_sfx_cached_sync(&item.mp3_url, &item.title, root_opt.as_deref())
+        {
+            if let Some(it) = self.sfx_results.iter_mut().find(|x| x.id == id) {
+                it.cached_path = Some(cached.clone());
+                it.byte_size = Some(size);
+                if dur.is_some() {
+                    it.duration_ms = dur;
+                }
+                it.sha256 = Some(sha);
+            }
+            match sfx::save_sfx_to_downloads(&cached, &item.title, root_opt.as_deref()) {
+                Ok(dest) => {
+                    if let Some(it) = self.sfx_results.iter_mut().find(|x| x.id == id) {
+                        it.saved_path = Some(dest.clone());
+                    }
+                    self.show_toast(
+                        format!(
+                            "Saved {}",
+                            dest.file_name().and_then(|n| n.to_str()).unwrap_or("SFX")
+                        ),
+                        false,
+                    );
+                }
+                Err(e) => self.show_toast(e, true),
+            }
+            return;
+        }
+        if self.sfx_saving_id.as_deref() == Some(id) {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.sfx_saving_id = Some(id.to_string());
+        let http = self.http.clone();
+        self.tokio_rt.spawn(async move {
+            let res = sfx::ensure_sfx_cached(&http, &item.mp3_url, &item.title, root_opt.as_deref()).await;
+            handle.update_if(move |s, _| {
+                if s.sfx_saving_id.as_deref() == Some(item.id.as_str()) {
+                    s.sfx_saving_id = None;
+                }
+                match res {
+                    Ok((cached, size, dur, sha)) => {
+                        let saved = sfx::save_sfx_to_downloads(&cached, &item.title, root_opt.as_deref());
+                        if let Some(it) = s.sfx_results.iter_mut().find(|x| x.id == item.id) {
+                            it.cached_path = Some(cached);
+                            it.byte_size = Some(size);
+                            if dur.is_some() {
+                                it.duration_ms = dur;
+                            }
+                            it.sha256 = Some(sha);
+                            if let Ok(ref dest) = saved {
+                                it.saved_path = Some(dest.clone());
+                            }
+                        }
+                        match saved {
+                            Ok(dest) => s.show_toast(
+                                format!(
+                                    "Saved {}",
+                                    dest.file_name().and_then(|n| n.to_str()).unwrap_or("SFX")
+                                ),
+                                false,
+                            ),
+                            Err(e) => s.show_toast(e, true),
+                        }
+                    }
+                    Err(e) => s.show_toast(e, true),
+                }
+                true
+            });
+        });
+    }
+
+    pub fn toggle_yt_preview_play(&mut self, id: &str) {
+        if self.audio_snap.active_id.as_deref() == Some(id) {
+            match self.audio_snap.status {
+                PlaybackStatus::Playing => {
+                    self.audio_player.pause();
+                    return;
+                }
+                PlaybackStatus::Paused => {
+                    self.audio_player.resume();
+                    return;
+                }
+                PlaybackStatus::Idle => {}
+            }
+        }
+        let Some((it, _)) = self.yt_finished.iter().find(|(x, _)| x.id == id) else {
+            return;
+        };
+        if it.is_audio && it.path.exists() {
+            let hint_ms = it.duration_secs.map(|d| (d * 1000.0).round() as u64);
+            self.audio_player.play(it.id.clone(), it.path.clone(), hint_ms);
+        }
+    }
+
+    // ---- yt-dlp Music & Video Grabber ----
+    pub fn paste_yt_url(&mut self) {
+        if let Some(clip) = win32::paste_text_from_clipboard() {
+            let trimmed = clip.trim();
+            if !trimmed.is_empty() {
+                self.yt_url = TextEdit::new(trimmed.to_string());
+                self.yt_error = None;
+                return;
+            }
+        }
+        self.show_toast("Clipboard is empty", false);
+    }
+
+    pub fn install_ytdlp(&mut self) {
+        if self.yt_installing {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.yt_installing = true;
+        self.yt_install_progress = 0.02;
+        self.yt_progress_display = 0.0;
+        self.yt_phase = "Downloading yt-dlp".into();
+        self.yt_error = None;
+        self.push_yt_log("Installing official yt-dlp.exe from GitHub Releases…".into());
+
+        let http = self.http.clone();
+        let root_opt = self.config.override_root_opt().map(String::from);
+        self.tokio_rt.spawn(async move {
+            let hp = handle.clone();
+            let res = ytdlp::install_ytdlp_binary(&http, root_opt.as_deref(), move |frac, msg| {
+                hp.update_if(move |s, _| {
+                    s.yt_install_progress = frac;
+                    s.yt_phase = msg;
+                    true
+                });
+            })
+            .await;
+            handle.update_if(move |s, _| {
+                s.yt_installing = false;
+                match res {
+                    Ok(path) => {
+                        s.yt_bin = Some(path.clone());
+                        s.yt_install_progress = 1.0;
+                        s.yt_progress_target = 1.0;
+                        s.yt_phase = "yt-dlp ready".into();
+                        s.push_yt_log(format!("Installed yt-dlp at {path}"));
+                        s.show_toast("yt-dlp installed", false);
+                    }
+                    Err(e) => {
+                        s.yt_error = Some(e.clone());
+                        s.yt_phase = "Install failed".into();
+                        s.push_yt_log(format!("ERROR: {e}"));
+                        s.show_toast(e, true);
+                    }
+                }
+                true
+            });
+        });
+    }
+
+    pub fn push_yt_log(&mut self, line: String) {
+        self.yt_log.push(line);
+        if self.yt_log.len() > 2000 {
+            let drop_n = self.yt_log.len() - 2000;
+            self.yt_log.drain(0..drop_n);
+        }
+    }
+
+    pub fn copy_yt_log(&mut self) {
+        if self.yt_log.is_empty() {
+            return;
+        }
+        let text = self.yt_log.join("\r\n");
+        let ok = win32::copy_text_to_clipboard(&text).is_ok();
+        if ok {
+            self.yt_log_copied_at = Some(Instant::now());
+            self.show_toast("Log copied", false);
+        } else {
+            self.copy_to_clipboard(&text, "Log copied");
+            self.yt_log_copied_at = Some(Instant::now());
+        }
+    }
+
+    pub fn copy_yt_error(&mut self) {
+        let Some(err) = self.yt_error.clone() else {
+            return;
+        };
+        let ok = win32::copy_text_to_clipboard(&err).is_ok();
+        if ok {
+            self.yt_err_copied_at = Some(Instant::now());
+            self.show_toast("Error copied", false);
+        } else {
+            self.copy_to_clipboard(&err, "Error copied");
+            self.yt_err_copied_at = Some(Instant::now());
+        }
+    }
+
+    pub fn set_ytdlp_cookies_browser(&mut self, browser: crate::config::YtCookiesBrowser) {
+        self.config.ytdlp_cookies_browser = browser;
+        self.save_config();
+    }
+
+    pub fn cancel_yt_download(&mut self) {
+        self.yt_cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn open_sfx_info(&mut self, item: SfxItem, row_key: &str) {
+        let origin_rect = rune::memo::layout_with(row_key, |r| {
+            [r[0].to_bits(), r[1].to_bits(), r[2].to_bits(), r[3].to_bits()]
+        })
+        .map(|b| [
+            f32::from_bits(b[0]),
+            f32::from_bits(b[1]),
+            f32::from_bits(b[2]),
+            f32::from_bits(b[3]),
+        ])
+        .filter(|r| r[2] > 0.0 && r[3] > 0.0);
+        self.item_info_dialog = Some(ItemInfoModal {
+            kind: ItemInfoKind::Sfx(item),
+            origin_rect,
+            opened_at: Instant::now(),
+            closing_at: None,
+            copied_field: None,
+        });
+    }
+
+    pub fn open_yt_info(&mut self, item: YtFinishedItem, cover: Option<Image>, row_key: &str) {
+        let origin_rect = rune::memo::layout_with(row_key, |r| {
+            [r[0].to_bits(), r[1].to_bits(), r[2].to_bits(), r[3].to_bits()]
+        })
+        .map(|b| [
+            f32::from_bits(b[0]),
+            f32::from_bits(b[1]),
+            f32::from_bits(b[2]),
+            f32::from_bits(b[3]),
+        ])
+        .filter(|r| r[2] > 0.0 && r[3] > 0.0);
+        self.item_info_dialog = Some(ItemInfoModal {
+            kind: ItemInfoKind::YtDlp(item, cover),
+            origin_rect,
+            opened_at: Instant::now(),
+            closing_at: None,
+            copied_field: None,
+        });
+    }
+
+    pub fn close_item_info(&mut self) {
+        if let Some(m) = self.item_info_dialog.as_mut() {
+            if m.closing_at.is_none() {
+                m.closing_at = Some(Instant::now());
+            }
+        }
+    }
+
+    pub fn copy_info_field(&mut self, field: &'static str, value: &str) {
+        let _ = win32::copy_text_to_clipboard(value);
+        if let Some(m) = self.item_info_dialog.as_mut() {
+            m.copied_field = Some((field, Instant::now()));
+        }
+        self.show_toast("Copied", false);
+    }
+
+    pub fn ensure_yt_history_loaded(&mut self) {
+        if self.yt_history_loaded {
+            return;
+        }
+        self.yt_history_loaded = true;
+        let root_opt = self.config.override_root_opt().map(String::from);
+        let items = ytdlp::load_history(root_opt.as_deref());
+        if items.is_empty() {
+            return;
+        }
+        self.ensure_image_cache();
+        for it in items {
+            let cover_img = it.cover_bytes.as_ref().and_then(|bytes| {
+                self.image_cache.as_ref().map(|ic| {
+                    let arc: Arc<[u8]> = bytes.clone().into();
+                    ic.load_scaled(arc, 120.0, 2.0)
+                })
+            });
+            self.yt_finished.push((it, cover_img));
+        }
+    }
+
+    pub fn find_existing_yt_download(&self, url: &str, opts: &YtOptions) -> Option<YtFinishedItem> {
+        let media_id = ytdlp::extract_media_id(url);
+        let want_audio = opts.mode == YtMode::Audio;
+        let want_ext = if want_audio {
+            opts.audio_format.cli()
+        } else {
+            opts.video_container.cli()
+        };
+        self.yt_finished
+            .iter()
+            .find(|(it, _)| {
+                it.media_id == media_id
+                    && it.is_audio == want_audio
+                    && it.ext.eq_ignore_ascii_case(want_ext)
+                    && it.path.is_file()
+            })
+            .map(|(it, _)| it.clone())
+    }
+
+    pub fn confirm_yt_redownload(&mut self) {
+        self.yt_confirm_redl = None;
+        self.start_yt_download_inner(true);
+    }
+
+    pub fn remove_yt_finished(&mut self, idx: usize) {
+        if idx < self.yt_finished.len() {
+            self.yt_finished.remove(idx);
+            ytdlp::save_history(&self.yt_finished, self.config.override_root_opt());
+        }
+    }
+
+    pub fn start_yt_download(&mut self) {
+        self.start_yt_download_inner(false);
+    }
+
+    fn start_yt_download_inner(&mut self, force: bool) {
+        if self.yt_busy || self.yt_installing {
+            return;
+        }
+        let raw_url = self.yt_url.text.trim().to_string();
+        let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+            raw_url
+        } else if ytdlp::detect_media_link_kind(&raw_url).is_some() {
+            format!("https://{raw_url}")
+        } else {
+            raw_url
+        };
+        if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+            self.yt_error = Some("Paste a valid http(s) link".into());
+            return;
+        }
+        if ytdlp::detect_media_link_kind(&url) == Some(ytdlp::MediaLinkKind::YouTubeMusic) {
+            self.yt_mode = YtMode::Audio;
+        }
+        let opts = YtOptions {
+            mode: self.yt_mode,
+            audio_format: self.yt_audio_format,
+            video_quality: self.yt_video_quality,
+            video_container: self.yt_video_container,
+            cookies_browser: self.config.ytdlp_cookies_browser,
+        };
+        self.ensure_yt_history_loaded();
+        if !force {
+            if let Some(existing) = self.find_existing_yt_download(&url, &opts) {
+                self.yt_confirm_redl = Some(existing);
+                return;
+            }
+        }
+        let Some(yt_bin) = self.yt_bin.clone() else {
+            self.yt_error = Some("yt-dlp not installed".into());
+            return;
+        };
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+
+        let root_opt = self.config.override_root_opt().map(String::from);
+        let out_dir = ytdlp::ytdlp_output_dir(opts.mode, root_opt.as_deref());
+        let ff_path = self.vc_ffmpeg.clone();
+        let http = self.http.clone();
+        let media_id = ytdlp::extract_media_id(&url);
+        let source_url = url.clone();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.yt_cancel = cancel.clone();
+        self.yt_busy = true;
+        self.yt_phase = "Starting".into();
+        self.yt_title.clear();
+        self.yt_progress_target = 0.02;
+        self.yt_progress_display = 0.0;
+        self.yt_speed = None;
+        self.yt_eta = None;
+        self.yt_error = None;
+        self.yt_last_thumb_url = None;
+        self.yt_last_duration = None;
+        self.yt_log.clear();
+        self.yt_wave_epoch = Instant::now();
+
+        let meta_slot: Arc<Mutex<(Option<String>, String, Option<f64>)>> =
+            Arc::new(Mutex::new((None, String::new(), None)));
+
+        self.tokio_rt.spawn(async move {
+            let h_ev = handle.clone();
+            let meta_cb = meta_slot.clone();
+            let res = ytdlp::run_ytdlp(
+                &yt_bin,
+                &url,
+                &opts,
+                &out_dir,
+                ff_path.as_deref(),
+                cancel.clone(),
+                move |ev| {
+                    if let YtStreamEvent::Meta {
+                        title,
+                        thumbnail_url,
+                        duration_secs,
+                    } = &ev
+                    {
+                        if let Ok(mut m) = meta_cb.lock() {
+                            *m = (thumbnail_url.clone(), title.clone(), *duration_secs);
+                        }
+                    }
+                    h_ev.update_if(move |s, _| {
+                        match ev {
+                            YtStreamEvent::Log(line) => {
+                                s.push_yt_log(line);
+                            }
+                            YtStreamEvent::Meta {
+                                title,
+                                thumbnail_url,
+                                duration_secs,
+                            } => {
+                                s.yt_title = title;
+                                s.yt_last_thumb_url = thumbnail_url;
+                                s.yt_last_duration = duration_secs;
+                                s.yt_phase = "Downloading".into();
+                            }
+                            YtStreamEvent::Progress { frac, speed, eta } => {
+                                s.yt_phase = "Downloading".into();
+                                if frac > s.yt_progress_target || s.yt_progress_target < 0.05 {
+                                    s.yt_progress_target = frac.clamp(0.0, 0.99);
+                                }
+                                if speed.is_some() {
+                                    s.yt_speed = speed;
+                                }
+                                if eta.is_some() {
+                                    s.yt_eta = eta;
+                                }
+                            }
+                            YtStreamEvent::Phase(ph) => {
+                                s.yt_phase = ph;
+                            }
+                            YtStreamEvent::FileReady(_) => {}
+                        }
+                        true
+                    });
+                },
+            )
+            .await;
+
+            // Fetch cover art thumbnail or fall back to embedded ID3 APIC cover art.
+            let (thumb_url_snap, title_snap, dur_snap) = meta_slot
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or((None, String::new(), None));
+
+            let finished_item = match res {
+                Ok(Some(path)) => {
+                    let size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+                    let mut cover_bytes = if let Some(turl) = thumb_url_snap.as_deref() {
+                        cache::fetch_image_bytes(&http, turl, 6 * 1024 * 1024)
+                            .await
+                            .ok()
+                            .map(|(b, _, _)| b)
+                    } else {
+                        None
+                    };
+                    if cover_bytes.is_none() {
+                        let p_clone = path.clone();
+                        cover_bytes = tokio::task::spawn_blocking(move || {
+                            ytdlp::load_cover_art_from_file(&p_clone)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                    }
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    let title = if title_snap.is_empty() {
+                        path.file_stem()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Download")
+                            .to_string()
+                    } else {
+                        title_snap
+                    };
+                    Ok(YtFinishedItem {
+                        id: format!("yt-{}", cache::fnv1a_hex(&path.to_string_lossy())),
+                        media_id: media_id.clone(),
+                        source_url: source_url.clone(),
+                        title,
+                        path,
+                        ext,
+                        is_audio: opts.mode == YtMode::Audio,
+                        byte_size: size,
+                        duration_secs: dur_snap,
+                        cover_bytes,
+                    })
+                }
+                Ok(None) => Err("Download finished but output path was not reported".into()),
+                Err(e) => Err(e),
+            };
+
+            handle.update_if(move |s, _| {
+                s.yt_busy = false;
+                s.yt_speed = None;
+                s.yt_eta = None;
+                match finished_item {
+                    Ok(item) => {
+                        s.yt_progress_target = 1.0;
+                        s.yt_phase = "Done".into();
+                        s.ensure_image_cache();
+                        let cover_img = item.cover_bytes.as_ref().and_then(|bytes| {
+                            s.image_cache.as_ref().map(|ic| {
+                                let arc: Arc<[u8]> = bytes.clone().into();
+                                ic.load_scaled(arc, 120.0, 2.0)
+                            })
+                        });
+                        let label = item.title.clone();
+                        // Deduplicate existing entry with same media_id + ext so recent list stays clean.
+                        s.yt_finished.retain(|(x, _)| {
+                            !(x.media_id == item.media_id
+                                && x.is_audio == item.is_audio
+                                && x.ext.eq_ignore_ascii_case(&item.ext))
+                        });
+                        s.yt_finished.insert(0, (item, cover_img));
+                        if s.yt_finished.len() > 50 {
+                            s.yt_finished.truncate(50);
+                        }
+                        ytdlp::save_history(&s.yt_finished, s.config.override_root_opt());
+                        s.show_toast(format!("Saved {label}"), false);
+                    }
+                    Err(e) => {
+                        if e == "Cancelled" {
+                            s.yt_phase = "Cancelled".into();
+                            s.show_toast("Download cancelled", false);
+                        } else {
+                            s.yt_phase = "Failed".into();
+                            s.yt_error = Some(e.clone());
+                            s.push_yt_log(format!("ERROR: {e}"));
+                            s.show_toast(e, true);
+                        }
+                    }
+                }
+                true
+            });
+        });
+    }
+
+    // ---- Browser preferences ----
+    pub fn set_browser_zoom(&mut self, zoom: f32) {
+        let z = zoom.clamp(0.5, 2.5);
+        self.config.browser_zoom = z;
+        self.webview.set_zoom(z);
+        self.save_config();
+    }
+
+    pub fn set_browser_search_engine(&mut self, engine: config::BrowserSearchEngine) {
+        self.config.browser_search_engine = engine;
+        self.save_config();
+    }
+
+    pub fn apply_browser_home_url(&mut self) {
+        let raw = self.browser_home_edit.text.trim().to_string();
+        let norm = if raw.is_empty() {
+            "https://www.google.com/imghp".to_string()
+        } else if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw
+        } else {
+            format!("https://{raw}")
+        };
+        self.config.browser_home_url = norm;
+        self.save_config();
+    }
+
+    pub fn set_browser_mute(&mut self, muted: bool) {
+        self.config.browser_mute = muted;
+        self.webview.set_muted(muted);
+        self.save_config();
+    }
+
+    pub fn set_browser_block_popups(&mut self, block: bool) {
+        self.config.browser_block_popups = block;
+        self.save_config();
+    }
+
+    pub fn set_show_bookmarks_bar(&mut self, show: bool) {
+        self.config.show_bookmarks_bar = show;
+        self.save_config();
+        self.sync_webview(self.route == Route::Browser);
+    }
+
+    pub fn clear_browser_data(&mut self) {
+        self.config.browser_history.clear();
+        self.save_config();
+        self.webview.clear_browsing_data();
+        self.show_toast("Cleared browser data", false);
+    }
+
+    // ---- Tool preference defaults ----
+    pub fn set_font_default_format(&mut self, fmt: FontFormat) {
+        self.config.font_default_format = match fmt {
+            FontFormat::Woff2 => "woff2".into(),
+            FontFormat::Ttf => "ttf".into(),
+        };
+        self.font_format = fmt;
+        self.save_config();
+    }
+
+    pub fn set_font_include_italic_default(&mut self, inc: bool) {
+        self.config.font_include_italic_default = inc;
+        self.font_include_italic = inc;
+        self.save_config();
+    }
+
+    pub fn set_ytdlp_default_audio_format(&mut self, fmt: YtAudioFormat) {
+        self.config.ytdlp_default_audio_format = fmt.cli().into();
+        self.yt_audio_format = fmt;
+        self.save_config();
+    }
+
+    pub fn set_ytdlp_default_video_quality(&mut self, q: YtVideoQuality) {
+        self.config.ytdlp_default_video_quality = q.label().to_lowercase();
+        self.yt_video_quality = q;
+        self.save_config();
+    }
+
+    pub fn set_ytdlp_default_video_container(&mut self, c: YtVideoContainer) {
+        self.config.ytdlp_default_video_container = c.cli().into();
+        self.yt_video_container = c;
+        self.save_config();
+    }
+
+    pub fn set_vc_default_format(&mut self, fmt: VideoFormat) {
+        self.config.vc_default_format = fmt.ext().into();
+        self.vc_format = fmt;
+        self.save_config();
+    }
+
+    pub fn set_vc_default_codec(&mut self, codec: VideoCodec) {
+        self.config.vc_default_codec = match codec {
+            VideoCodec::H265 => "h265",
+            VideoCodec::ProRes => "prores",
+            VideoCodec::Copy => "copy",
+            VideoCodec::H264 => "h264",
+        }
+        .into();
+        self.vc_codec = codec;
+        self.save_config();
+    }
+
+    pub fn set_vc_default_resolution(&mut self, res: VideoResolution) {
+        self.config.vc_default_resolution = res.label().to_lowercase();
+        self.vc_resolution = res;
+        self.save_config();
+    }
+
+    pub fn set_rmbg_default_engine(&mut self, eng: BgEngine) {
+        self.config.rmbg_default_engine = match eng {
+            BgEngine::Ai => "ai",
+            BgEngine::Fast => "fast",
+            BgEngine::Auto => "auto",
+        }
+        .into();
+        self.rmbg_engine = eng;
+        self.save_config();
+    }
+
+    pub fn set_sfx_auto_cache(&mut self, auto: bool) {
+        self.config.sfx_auto_cache = auto;
+        self.save_config();
+    }
+
+    // ---- Inbuilt tools probe & update dialog ----
+    pub fn refresh_tools_info(&mut self) {
+        if self.tools_info_loading {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.tools_info_loading = true;
+        let root_opt = self.config.override_root_opt().map(String::from);
+        self.tokio_rt.spawn_blocking(move || {
+            let info = crate::tools::updater::probe_all_tools(root_opt.as_deref());
+            handle.update_if(move |s, _| {
+                s.tools_info = info;
+                s.tools_info_loading = false;
+                s.tools_probe_done = true;
+                true
+            });
+        });
+    }
+
+    pub fn start_tool_update(&mut self, tool_id: crate::tools::updater::ToolId) {
+        if self
+            .tool_update_dialog
+            .as_ref()
+            .is_some_and(|d| d.busy)
+        {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.tool_update_dialog = Some(ToolUpdateDialog {
+            tool_id,
+            busy: true,
+            progress: 0.02,
+            status: format!("Preparing {} update…", tool_id.name()),
+            error: None,
+            done_msg: None,
+        });
+        let http = self.http.clone();
+        let root_opt = self.config.override_root_opt().map(String::from);
+        self.tokio_rt.spawn(async move {
+            let h_prog = handle.clone();
+            let res = crate::tools::updater::update_tool(
+                tool_id,
+                &http,
+                root_opt.as_deref(),
+                move |frac, msg| {
+                    h_prog.update_if(move |s, _| {
+                        if let Some(d) = s.tool_update_dialog.as_mut() {
+                            d.progress = frac;
+                            d.status = msg;
+                            return true;
+                        }
+                        false
+                    });
+                },
+            )
+            .await;
+            handle.update_if(move |s, _| {
+                if let Some(d) = s.tool_update_dialog.as_mut() {
+                    d.busy = false;
+                    match res {
+                        Ok(msg) => {
+                            d.progress = 1.0;
+                            d.status = "Done".into();
+                            d.done_msg = Some(msg.clone());
+                            s.show_toast(msg, false);
+                        }
+                        Err(e) => {
+                            d.status = "Update failed".into();
+                            d.error = Some(e);
+                        }
+                    }
+                }
+                s.refresh_tools_info();
+                true
+            });
+        });
+    }
+
+    pub fn close_tool_update_dialog(&mut self) {
+        if self
+            .tool_update_dialog
+            .as_ref()
+            .is_some_and(|d| d.busy)
+        {
+            return;
+        }
+        self.tool_update_dialog = None;
     }
 }

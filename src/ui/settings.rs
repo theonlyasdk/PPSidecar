@@ -27,6 +27,7 @@ pub fn view(
             SettingsTab::General => general_pane(s, p, overlays),
             SettingsTab::Sources => sources_pane(s, p, overlays),
             SettingsTab::Browser => browser_pane(s, p, overlays),
+            SettingsTab::Tools => tools_pane(s, p, overlays),
             SettingsTab::Storage => storage_pane(s, p, overlays),
             SettingsTab::About => about_pane(s, p),
         }
@@ -34,15 +35,20 @@ pub fn view(
         search_results_pane(s, p, &q, overlays)
     };
 
+    if let Some(dlg) = s.tool_update_dialog.as_ref() {
+        overlays.push(tool_update_dialog_overlay(p, dlg));
+    }
+
     let tab_bar = (!wide).then(|| {
         let idx = match tab {
             SettingsTab::General => 0,
             SettingsTab::Sources => 1,
             SettingsTab::Browser => 2,
-            SettingsTab::Storage => 3,
-            SettingsTab::About => 4,
+            SettingsTab::Tools => 3,
+            SettingsTab::Storage => 4,
+            SettingsTab::About => 5,
         };
-        SegmentedControl::new(&["General", "Sources", "Browser", "Storage", "About"], Some(idx))
+        SegmentedControl::new(&["General", "Sources", "Browser", "Tools", "Storage", "About"], Some(idx))
             .key("settings-tabs")
             .label("Settings section")
             .as_tabs()
@@ -52,8 +58,9 @@ pub fn view(
                 let target = match i {
                     1 => SettingsTab::Sources,
                     2 => SettingsTab::Browser,
-                    3 => SettingsTab::Storage,
-                    4 => SettingsTab::About,
+                    3 => SettingsTab::Tools,
+                    4 => SettingsTab::Storage,
+                    5 => SettingsTab::About,
                     _ => SettingsTab::General,
                 };
                 s.navigate(Route::Settings(target), tx);
@@ -140,10 +147,11 @@ pub fn view(
 
 fn settings_rail(s: &AppState, p: Paint, active_tab: SettingsTab, width: f32) -> El {
     let k = p.k;
-    let items: [(&str, &Icon, &str, SettingsTab); 5] = [
+    let items: [(&str, &Icon, &str, SettingsTab); 6] = [
         ("stab-general", &ic::SLIDERS_HORIZONTAL, "General", SettingsTab::General),
         ("stab-sources", &ic::CPU, "Sources", SettingsTab::Sources),
         ("stab-browser", &ic::GLOBE, "Browser", SettingsTab::Browser),
+        ("stab-tools", &ic::DOWNLOAD, "Tools", SettingsTab::Tools),
         ("stab-storage", &ic::HARD_DRIVE, "Storage", SettingsTab::Storage),
         ("stab-about", &ic::INFO, "About", SettingsTab::About),
     ];
@@ -344,6 +352,12 @@ fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
             PinnedTab::Media => &ic::LAYOUT_GRID,
             PinnedTab::Notes => &ic::NOTEBOOK_PEN,
             PinnedTab::Browser => &ic::GLOBE,
+            PinnedTab::Fonts => &ic::TYPE,
+            PinnedTab::RemoveBg => &ic::SCISSORS,
+            PinnedTab::VideoConvert => &ic::ARROW_LEFT_RIGHT,
+            PinnedTab::Sfx => &ic::VOLUME_2,
+            PinnedTab::Music => &ic::MUSIC,
+            PinnedTab::Video => &ic::VIDEO,
             PinnedTab::Settings => &ic::SETTINGS,
         };
         setting_row(p, &format!("pin-row-{}", tab.key_suffix()), Some(ic_ref), tab.label(), sw)
@@ -718,7 +732,7 @@ fn sources_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                             )
                             .child(sw),
                     )
-                    .child(input),
+                    .children(enabled.then_some(input)),
             )
         })
         .collect();
@@ -1035,6 +1049,68 @@ fn browser_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
         );
     }
 
+    let ytdlp_labels: Vec<&'static str> = config::YtCookiesBrowser::ALL
+        .iter()
+        .map(|b| b.label())
+        .collect();
+    let ytdlp_select = Select::new("ytdlp-cookies-select", &ytdlp_labels)
+        .label("yt-dlp browser cookies")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(s.config.ytdlp_cookies_browser.label()))
+        .open(s.is_overlay_open("ytdlp-cookies-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("ytdlp-cookies-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            s.set_ytdlp_cookies_browser(config::YtCookiesBrowser::from_label(v));
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    let br_zoom_labels: Vec<&'static str> = config::BROWSER_ZOOM_PRESETS
+        .iter()
+        .map(|(_, l)| *l)
+        .collect();
+    let br_zoom_select = Select::new("br-zoom-select", &br_zoom_labels)
+        .label("Default browser zoom")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(config::browser_zoom_label(s.config.browser_zoom)))
+        .open(s.is_overlay_open("br-zoom-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("br-zoom-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            s.set_browser_zoom(config::parse_browser_zoom(v));
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    let se_labels: Vec<&'static str> = config::BrowserSearchEngine::ALL
+        .iter()
+        .map(|e| e.label())
+        .collect();
+    let se_select = Select::new("br-search-engine-select", &se_labels)
+        .label("Search engine")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(s.config.browser_search_engine.label()))
+        .open(s.is_overlay_open("br-search-engine-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("br-search-engine-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            s.set_browser_search_engine(config::BrowserSearchEngine::from_label(v));
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    let home_input = TextInput::new(&s.browser_home_edit)
+        .width(None)
+        .placeholder("https://www.google.com/imghp")
+        .leading_icon(&ic::HOME)
+        .leading_icon_size(13.0)
+        .on_edit(|s: &mut AppState| &mut s.browser_home_edit)
+        .on_blur(|s: &mut AppState, _| s.apply_browser_home_url())
+        .on_submit(|s: &mut AppState, _| s.apply_browser_home_url())
+        .build(k)
+        .key("br-home-url-input");
+
     col()
         .w_full()
         .gap(12.0)
@@ -1042,16 +1118,545 @@ fn browser_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
             p,
             "browser-privacy-sec",
             "Browsing",
-            [switch_row(
-                p,
-                "br-adblock-row",
-                Some(&ic::SHIELD),
-                "Block ads & trackers",
-                s.config.browser_adblock,
-                |s| s.set_browser_adblock(!s.config.browser_adblock),
-            )],
+            [
+                switch_row(
+                    p,
+                    "br-adblock-row",
+                    Some(&ic::SHIELD),
+                    "Block ads & trackers",
+                    s.config.browser_adblock,
+                    |s| s.set_browser_adblock(!s.config.browser_adblock),
+                ),
+                switch_row(
+                    p,
+                    "br-popups-row",
+                    Some(&ic::EXTERNAL_LINK),
+                    "Block popups",
+                    s.config.browser_block_popups,
+                    |s| s.set_browser_block_popups(!s.config.browser_block_popups),
+                ),
+                switch_row(
+                    p,
+                    "br-bookmarks-row",
+                    Some(&ic::BOOKMARK),
+                    "Show bookmarks bar",
+                    s.config.show_bookmarks_bar,
+                    |s| s.set_show_bookmarks_bar(!s.config.show_bookmarks_bar),
+                ),
+                switch_row(
+                    p,
+                    "br-mute-row",
+                    Some(&ic::VOLUME_X),
+                    "Mute audio",
+                    s.config.browser_mute,
+                    |s| s.set_browser_mute(!s.config.browser_mute),
+                ),
+                setting_row(
+                    p,
+                    "br-zoom-row",
+                    Some(&ic::ZOOM_IN),
+                    "Default zoom",
+                    br_zoom_select,
+                ),
+                setting_row(
+                    p,
+                    "br-se-row",
+                    Some(&ic::SEARCH),
+                    "Search engine",
+                    se_select,
+                ),
+                col()
+                    .key("br-home-row")
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(6.0)
+                    .child(text("Home page").font(p.micro()).color(k.c.text_muted))
+                    .child(home_input),
+                setting_row(
+                    p,
+                    "br-clear-row",
+                    Some(&ic::TRASH_2),
+                    "Browsing data",
+                    Button::new("Clear")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .help("Clear browser history, cookies, and cache")
+                        .on_press(|s: &mut AppState| s.clear_browser_data())
+                        .build(k)
+                        .key("br-clear-data-btn"),
+                ),
+            ],
         ))
         .child(settings_section(p, "cookies-sec", "Cookie Import", cookie_rows))
+        .child(settings_section(
+            p,
+            "ytdlp-cookies-sec",
+            "yt-dlp",
+            [setting_row(
+                p,
+                "ytdlp-cookies-row",
+                Some(&ic::DOWNLOAD),
+                "Browser cookies",
+                ytdlp_select,
+            )],
+        ))
+}
+
+fn tools_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
+    let k = p.k;
+    use crate::tools::fonts::FontFormat;
+    use crate::tools::removebg::BgEngine;
+    use crate::tools::updater::ToolId;
+    use crate::tools::video_convert::{VideoCodec, VideoFormat, VideoResolution};
+    use crate::tools::ytdlp::{YtAudioFormat, YtVideoContainer, YtVideoQuality};
+
+    // Inbuilt binaries section
+    let mut tool_rows: Vec<El> = Vec::new();
+    for id in ToolId::ALL {
+        let info = s.tools_info.iter().find(|t| t.id == id);
+        let installed = info.is_some_and(|t| t.installed);
+        let meta = match info {
+            Some(t) if t.installed => {
+                let mut parts = Vec::new();
+                if let Some(v) = &t.version {
+                    parts.push(v.clone());
+                }
+                if t.byte_size > 0 {
+                    parts.push(format_bytes(t.byte_size));
+                }
+                if parts.is_empty() {
+                    "Installed".to_string()
+                } else {
+                    parts.join(" · ")
+                }
+            }
+            Some(_) => "Not installed".to_string(),
+            None if s.tools_info_loading => "Checking…".to_string(),
+            None => "Unknown".to_string(),
+        };
+        let path_tip = info
+            .and_then(|t| t.path.clone())
+            .unwrap_or_else(|| cache::shared_bin_dir().to_string_lossy().to_string());
+        let action = if id.can_update() {
+            Button::new(if installed { "Update" } else { "Install" })
+                .variant(if installed {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::Contrast
+                })
+                .control_size(ControlSize::Small)
+                .disabled(s.tool_update_dialog.as_ref().is_some_and(|d| d.busy))
+                .on_press(move |s: &mut AppState| s.start_tool_update(id))
+                .build(k)
+                .key(format!("tool-upd-{}", id.key()))
+        } else {
+            text(id.update_action_label())
+                .font(p.micro())
+                .color(k.c.text_faint)
+        };
+        tool_rows.push(
+            row()
+                .key(format!("tool-row-{}", id.key()))
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(10.0)
+                .center_y()
+                .justify_between()
+                .help(path_tip)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(id.name()).font(p.label()).color(k.c.text_base))
+                        .child(
+                            text(meta)
+                                .font(k.ty.mono)
+                                .color(if installed {
+                                    k.c.text_muted
+                                } else {
+                                    k.c.warning.icon
+                                })
+                                .clip_x(),
+                        ),
+                )
+                .child(action),
+        );
+    }
+
+    tool_rows.push(setting_row(
+        p,
+        "tools-bin-row",
+        Some(&ic::FOLDER),
+        "Shared bin folder",
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                IconButton::new(&ic::REFRESH_CW)
+                    .label("Rescan")
+                    .help("Rescan installed tools")
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(s.tools_info_loading)
+                    .on_press(|s: &mut AppState| s.refresh_tools_info())
+                    .build(k)
+                    .key("tools-rescan-btn"),
+            )
+            .child(
+                Button::new("Open")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| {
+                        let dir = cache::shared_bin_dir();
+                        if let Err(e) = cache::open_folder_sync(&dir) {
+                            s.show_toast(e, true);
+                        }
+                    })
+                    .build(k)
+                    .key("tools-open-bin-btn"),
+            ),
+    ));
+
+    // Fonts preferences (TTF / WOFF2 selector moved here from Fonts tool!)
+    let font_fmt_cur = if s.config.font_default_format == "woff2" {
+        "WOFF2"
+    } else {
+        "TTF"
+    };
+    let font_fmt_sel = Select::new("tools-font-fmt-select", &["TTF", "WOFF2"])
+        .label("Font format")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(font_fmt_cur))
+        .open(s.is_overlay_open("tools-font-fmt-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("tools-font-fmt-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            s.set_font_default_format(if v == "WOFF2" {
+                FontFormat::Woff2
+            } else {
+                FontFormat::Ttf
+            });
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    // yt-dlp preferences
+    let afmt_labels: Vec<&'static str> = YtAudioFormat::ALL.iter().map(|f| f.label()).collect();
+    let afmt_sel = Select::new("tools-yt-afmt-select", &afmt_labels)
+        .label("Default audio format")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(
+            YtAudioFormat::ALL
+                .iter()
+                .find(|f| f.cli() == s.config.ytdlp_default_audio_format)
+                .copied()
+                .unwrap_or(YtAudioFormat::Mp3)
+                .label(),
+        ))
+        .open(s.is_overlay_open("tools-yt-afmt-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("tools-yt-afmt-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            if let Some(f) = YtAudioFormat::ALL.iter().copied().find(|f| f.label() == v) {
+                s.set_ytdlp_default_audio_format(f);
+            }
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    let vq_labels: Vec<&'static str> = YtVideoQuality::ALL.iter().map(|q| q.label()).collect();
+    let vq_sel = Select::new("tools-yt-vq-select", &vq_labels)
+        .label("Default video quality")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(
+            YtVideoQuality::ALL
+                .iter()
+                .find(|q| q.label().eq_ignore_ascii_case(&s.config.ytdlp_default_video_quality))
+                .copied()
+                .unwrap_or(YtVideoQuality::Best)
+                .label(),
+        ))
+        .open(s.is_overlay_open("tools-yt-vq-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("tools-yt-vq-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            if let Some(q) = YtVideoQuality::ALL.iter().copied().find(|q| q.label() == v) {
+                s.set_ytdlp_default_video_quality(q);
+            }
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    let vc_labels: Vec<&'static str> = YtVideoContainer::ALL.iter().map(|c| c.label()).collect();
+    let vc_sel = Select::new("tools-yt-vc-select", &vc_labels)
+        .label("Default video container")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(
+            YtVideoContainer::ALL
+                .iter()
+                .find(|c| c.cli() == s.config.ytdlp_default_video_container)
+                .copied()
+                .unwrap_or(YtVideoContainer::Mp4)
+                .label(),
+        ))
+        .open(s.is_overlay_open("tools-yt-vc-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("tools-yt-vc-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            if let Some(c) = YtVideoContainer::ALL.iter().copied().find(|c| c.label() == v) {
+                s.set_ytdlp_default_video_container(c);
+            }
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    // Video Convert preferences
+    let cv_fmt_labels: Vec<&'static str> = VideoFormat::ALL.iter().map(|f| f.label()).collect();
+    let cv_fmt_sel = Select::new("tools-vc-fmt-select", &cv_fmt_labels)
+        .label("Default convert format")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(
+            VideoFormat::ALL
+                .iter()
+                .find(|f| f.ext() == s.config.vc_default_format)
+                .copied()
+                .unwrap_or(VideoFormat::Mp4)
+                .label(),
+        ))
+        .open(s.is_overlay_open("tools-vc-fmt-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("tools-vc-fmt-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            if let Some(f) = VideoFormat::ALL.iter().copied().find(|f| f.label() == v) {
+                s.set_vc_default_format(f);
+            }
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    let cv_codec_labels: Vec<&'static str> = VideoCodec::ALL.iter().map(|c| c.label()).collect();
+    let cv_codec_sel = Select::new("tools-vc-codec-select", &cv_codec_labels)
+        .label("Default codec")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(match s.config.vc_default_codec.as_str() {
+            "h265" => "H.265",
+            "prores" => "ProRes",
+            "copy" => "Copy",
+            _ => "H.264",
+        }))
+        .open(s.is_overlay_open("tools-vc-codec-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("tools-vc-codec-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            s.set_vc_default_codec(VideoCodec::from_label(v));
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    let cv_res_labels: Vec<&'static str> = VideoResolution::ALL.iter().map(|r| r.label()).collect();
+    let cv_res_sel = Select::new("tools-vc-res-select", &cv_res_labels)
+        .label("Default resolution")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(
+            VideoResolution::ALL
+                .iter()
+                .find(|r| r.label().eq_ignore_ascii_case(&s.config.vc_default_resolution))
+                .copied()
+                .unwrap_or(VideoResolution::Source)
+                .label(),
+        ))
+        .open(s.is_overlay_open("tools-vc-res-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("tools-vc-res-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            s.set_vc_default_resolution(VideoResolution::from_label(v));
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    // Remove BG preferences
+    let rmbg_sel = Select::new("tools-rmbg-engine-select", &["Auto", "AI", "Fast"])
+        .label("Default remove background engine")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(match s.config.rmbg_default_engine.as_str() {
+            "ai" => "AI",
+            "fast" => "Fast",
+            _ => "Auto",
+        }))
+        .open(s.is_overlay_open("tools-rmbg-engine-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("tools-rmbg-engine-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            let eng = match v {
+                "AI" => BgEngine::Ai,
+                "Fast" => BgEngine::Fast,
+                _ => BgEngine::Auto,
+            };
+            s.set_rmbg_default_engine(eng);
+            s.open_overlay = None;
+        })
+        .build(k, overlays);
+
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(settings_section(p, "tools-bins-sec", "Inbuilt Tools", tool_rows))
+        .child(settings_section(
+            p,
+            "tools-fonts-sec",
+            "Fonts",
+            [
+                setting_row(
+                    p,
+                    "tools-font-fmt-row",
+                    Some(&ic::TYPE),
+                    "Download format",
+                    font_fmt_sel,
+                ),
+                switch_row(
+                    p,
+                    "tools-font-italic-row",
+                    Some(&ic::TYPE),
+                    "Include italics by default",
+                    s.config.font_include_italic_default,
+                    |s| s.set_font_include_italic_default(!s.config.font_include_italic_default),
+                ),
+            ],
+        ))
+        .child(settings_section(
+            p,
+            "tools-yt-sec",
+            "Music & Video",
+            [
+                setting_row(p, "tools-yt-afmt-row", Some(&ic::MUSIC), "Audio format", afmt_sel),
+                setting_row(p, "tools-yt-vq-row", Some(&ic::VIDEO), "Video quality", vq_sel),
+                setting_row(p, "tools-yt-vc-row", Some(&ic::FILM), "Video container", vc_sel),
+            ],
+        ))
+        .child(settings_section(
+            p,
+            "tools-vc-sec",
+            "Convert",
+            [
+                setting_row(p, "tools-vc-fmt-row", Some(&ic::ARROW_LEFT_RIGHT), "Format", cv_fmt_sel),
+                setting_row(p, "tools-vc-codec-row", Some(&ic::CPU), "Codec", cv_codec_sel),
+                setting_row(p, "tools-vc-res-row", Some(&ic::MONITOR), "Resolution", cv_res_sel),
+            ],
+        ))
+        .child(settings_section(
+            p,
+            "tools-rmbg-sec",
+            "Remove BG",
+            [setting_row(p, "tools-rmbg-row", Some(&ic::SCISSORS), "Engine", rmbg_sel)],
+        ))
+        .child(settings_section(
+            p,
+            "tools-sfx-sec",
+            "SFX",
+            [switch_row(
+                p,
+                "tools-sfx-cache-row",
+                Some(&ic::VOLUME_2),
+                "Auto-cache on play",
+                s.config.sfx_auto_cache,
+                |s| s.set_sfx_auto_cache(!s.config.sfx_auto_cache),
+            )],
+        ))
+}
+
+fn tool_update_dialog_overlay(p: Paint, dlg: &crate::state::ToolUpdateDialog) -> El {
+    let k = p.k;
+    let pct = (dlg.progress.clamp(0.0, 1.0) * 100.0).round() as i32;
+    let fill_flex = dlg.progress.clamp(0.0, 1.0);
+    let rem_flex = (1.0 - fill_flex).max(0.0);
+
+    let bar = row()
+        .w_full()
+        .h(4.0)
+        .radius(2.0)
+        .fill(k.c.layer_03)
+        .child(
+            el().grow(fill_flex)
+                .h_full()
+                .radius(2.0)
+                .fill(if dlg.error.is_some() {
+                    k.c.danger.icon
+                } else {
+                    k.c.bg_contrast
+                })
+                .a11y_hidden(),
+        )
+        .child(el().grow(rem_flex).h_full().a11y_hidden());
+
+    let card = col()
+        .key("tool-update-card")
+        .w_full()
+        .max_w(380.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(k.radius.lg)
+        .fill(k.c.bg_deep)
+        .border(p.hair, k.c.border_base)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .children(dlg.busy.then(|| rune_kit::Spinner::new().size(13.0).build(k)))
+                        .child(
+                            text(format!("{} update", dlg.tool_id.name()))
+                                .font(p.label())
+                                .color(k.c.text_base),
+                        ),
+                )
+                .child(text(format!("{pct}%")).font(k.ty.mono).color(k.c.text_muted)),
+        )
+        .child(bar)
+        .child(text(dlg.status.clone()).font(p.caption()).color(k.c.text_muted).wrap())
+        .children(dlg.done_msg.as_ref().map(|m| {
+            text(m.clone()).font(p.caption()).color(k.c.success.icon).wrap()
+        }))
+        .children(dlg.error.as_ref().map(|e| {
+            text(e.clone()).font(p.caption()).color(k.c.danger.icon).wrap()
+        }))
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(6.0)
+                .child(
+                    Button::new(if dlg.busy { "Updating…" } else { "Close" })
+                        .variant(if dlg.busy {
+                            ButtonVariant::Neutral
+                        } else {
+                            ButtonVariant::Contrast
+                        })
+                        .control_size(ControlSize::Small)
+                        .disabled(dlg.busy)
+                        .on_press(|s: &mut AppState| s.close_tool_update_dialog())
+                        .build(k)
+                        .key("tool-upd-close-btn"),
+                ),
+        );
+
+    el().key("tool-update-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .padding(20.0)
+        .center()
+        .child(
+            el().key("tool-update-scrim")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::srgba_u8(0, 0, 0, 175))
+                .on_press(|s: &mut AppState| s.close_tool_update_dialog()),
+        )
+        .child(card)
 }
 
 fn storage_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
@@ -1482,9 +2087,14 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
         sections.push(custom_pages_section(s, p));
     }
 
-    // Browser Cookie Import
-    if matches(&["cookie", "browser", "chrome", "firefox", "cromite", "waterfox", "brave", "edge", "import", "cookies.txt"]) {
+    // Browser Cookie Import & yt-dlp cookies
+    if matches(&["cookie", "browser", "chrome", "firefox", "cromite", "waterfox", "thorium", "helium", "brave", "edge", "opera", "vivaldi", "yt-dlp", "ytdlp", "youtube", "music", "import", "cookies.txt", "zoom", "search engine", "home", "bookmark", "popup", "mute", "clear"]) {
         sections.push(browser_pane(s, p, overlays));
+    }
+
+    // Tools & preferences
+    if matches(&["tools", "update", "ffmpeg", "ffprobe", "deno", "rembg", "python", "yt-dlp", "ytdlp", "font", "ttf", "woff2", "italic", "audio", "video", "convert", "codec", "resolution", "remove bg", "engine", "sfx"]) {
+        sections.push(tools_pane(s, p, overlays));
     }
 
     // Storage & Cache (per-row match)

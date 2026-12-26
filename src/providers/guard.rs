@@ -278,7 +278,7 @@ impl RequestGuard {
                 rng_state: now_nanos() ^ 0x9e37_79b9_7f4a_7c15,
                 ..Default::default()
             }),
-            thumb_sem: Arc::new(Semaphore::new(6)),
+            thumb_sem: Arc::new(Semaphore::new(8)),
         }
     }
 
@@ -290,7 +290,7 @@ impl RequestGuard {
                 rng_state: now_nanos() ^ 0x9e37_79b9_7f4a_7c15,
                 ..Default::default()
             }),
-            thumb_sem: Arc::new(Semaphore::new(6)),
+            thumb_sem: Arc::new(Semaphore::new(8)),
         }
     }
 

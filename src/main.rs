@@ -8,6 +8,7 @@ mod notes;
 mod platform;
 mod providers;
 mod state;
+mod tools;
 mod ui;
 
 use crate::platform::docking::{
@@ -335,8 +336,8 @@ fn setup(s: &mut AppState, waker: rune::Waker) {
     }
 }
 
-fn poll(s: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
-    s.drain_runtime_events()
+fn poll(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
+    s.drain_runtime_events_with_tx(Some(tx))
 }
 
 fn main() {
@@ -366,7 +367,17 @@ fn main() {
 
     let cfg = config::load();
     let shared = Arc::new(SharedRuntime::from_config(&cfg));
+    // Cap GPU resident texture memory so heavy image/GIF browsing stays silky and never OOMs.
+    rune::ImageCache::set_gpu_budget(Some(rune::GpuBudget {
+        resident: 192 * 1024 * 1024,
+        volatile: 64 * 1024 * 1024,
+    }));
     let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .expect("reqwest HTTP client");
     let tokio_rt = Arc::new(
@@ -538,6 +549,79 @@ fn main() {
                 s.palette_open = true;
             }),
             ("browser", |s| s.route = Route::Browser),
+            ("browser-error", |s| {
+                s.route = Route::Browser;
+                s.browser_error = Some(crate::browser::BrowserErrorInfo::new(
+                    "Tab crashed",
+                    "This page ran out of resources or crashed.",
+                    false,
+                ));
+            }),
+            ("fonts", |s| s.route = Route::Fonts),
+            ("removebg", |s| s.route = Route::RemoveBg),
+            ("convert", |s| s.route = Route::VideoConvert),
+            ("sfx", |s| s.route = Route::Sfx),
+            ("sfx-playing", |s| {
+                s.route = Route::Sfx;
+                s.sfx_results = vec![
+                    crate::tools::sfx::SfxItem {
+                        id: "d1".into(),
+                        title: "Vine Boom Sound".into(),
+                        mp3_url: "https://www.myinstants.com/media/sounds/vine-boom.mp3".into(),
+                        page_url: "https://www.myinstants.com/en/instant/vine-boom/".into(),
+                        accent_hex: Some([255, 0, 0]),
+                        cached_path: None,
+                        saved_path: None,
+                        duration_ms: Some(2100),
+                        byte_size: None,
+                        sha256: None,
+                    },
+                    crate::tools::sfx::SfxItem {
+                        id: "d2".into(),
+                        title: "Bruh Sound Effect".into(),
+                        mp3_url: "https://www.myinstants.com/media/sounds/bruh.mp3".into(),
+                        page_url: "https://www.myinstants.com/en/instant/bruh/".into(),
+                        accent_hex: Some([0, 180, 255]),
+                        cached_path: None,
+                        saved_path: None,
+                        duration_ms: Some(1400),
+                        byte_size: None,
+                        sha256: None,
+                    },
+                ];
+                s.audio_snap = crate::tools::audio_player::PlaybackSnapshot {
+                    active_id: Some("d1".into()),
+                    status: crate::tools::audio_player::PlaybackStatus::Playing,
+                    position_ms: 950,
+                    duration_ms: 2100,
+                    updated_at: std::time::Instant::now(),
+                    error: None,
+                    ended_naturally: false,
+                };
+            }),
+            ("music", |s| {
+                s.route = Route::Music;
+                s.yt_mode = crate::tools::ytdlp::YtMode::Audio;
+            }),
+            ("video", |s| {
+                s.route = Route::Video;
+                s.yt_mode = crate::tools::ytdlp::YtMode::Video;
+            }),
+            ("yt-log", |s| {
+                s.route = Route::Music;
+                s.yt_busy = true;
+                s.yt_phase = "Downloading".into();
+                s.yt_title = "Sample Track (Official Audio)".into();
+                s.yt_progress_target = 0.62;
+                s.yt_progress_display = 0.62;
+                s.yt_speed = Some("4.2MiB/s".into());
+                s.yt_eta = Some("00:08".into());
+                s.yt_log_open = true;
+                s.yt_log = vec![
+                    "$ yt-dlp -x --audio-format mp3 --embed-thumbnail ...".into(),
+                    "[download] 62.0% of 5.20MiB at 4.2MiB/s ETA 00:08".into(),
+                ];
+            }),
             ("settings", |s| {
                 s.premiere_open = true;
                 s.route = Route::Settings(SettingsTab::General);

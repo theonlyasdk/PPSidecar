@@ -70,10 +70,10 @@ pub const PROVIDER_DEFS: &[ProviderDef] = &[
     // GIFs
     ProviderDef { id: "tenor", label: "Tenor", category: ProviderCategory::Gifs, supports_images: false, supports_gifs: true, max_auto_pages: 1, default_enabled: true, requires_key: false, search_boost: 16 },
     ProviderDef { id: "giphy", label: "Giphy", category: ProviderCategory::Gifs, supports_images: false, supports_gifs: true, max_auto_pages: 1, default_enabled: true, requires_key: false, search_boost: 16 },
-    // Optional API-key stock sources
-    ProviderDef { id: "pexels", label: "Pexels", category: ProviderCategory::ApiKeys, supports_images: true, supports_gifs: false, max_auto_pages: 2, default_enabled: true, requires_key: true, search_boost: 15 },
-    ProviderDef { id: "pixabay", label: "Pixabay", category: ProviderCategory::ApiKeys, supports_images: true, supports_gifs: false, max_auto_pages: 2, default_enabled: true, requires_key: true, search_boost: 15 },
-    ProviderDef { id: "unsplash", label: "Unsplash", category: ProviderCategory::ApiKeys, supports_images: true, supports_gifs: false, max_auto_pages: 2, default_enabled: true, requires_key: true, search_boost: 15 },
+    // Optional API-key stock sources (disabled by default)
+    ProviderDef { id: "pexels", label: "Pexels", category: ProviderCategory::ApiKeys, supports_images: true, supports_gifs: false, max_auto_pages: 2, default_enabled: false, requires_key: true, search_boost: 15 },
+    ProviderDef { id: "pixabay", label: "Pixabay", category: ProviderCategory::ApiKeys, supports_images: true, supports_gifs: false, max_auto_pages: 2, default_enabled: false, requires_key: true, search_boost: 15 },
+    ProviderDef { id: "unsplash", label: "Unsplash", category: ProviderCategory::ApiKeys, supports_images: true, supports_gifs: false, max_auto_pages: 2, default_enabled: false, requires_key: true, search_boost: 15 },
 ];
 
 pub fn provider_def(id: &str) -> Option<&'static ProviderDef> {

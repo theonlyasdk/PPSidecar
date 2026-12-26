@@ -1,12 +1,17 @@
 pub mod browser;
 pub mod components;
+pub mod fonts;
 pub mod home;
 pub mod icons;
 pub mod media_grid;
 pub mod notes;
 pub mod palette;
+pub mod removebg;
 pub mod settings;
+pub mod sfx;
 pub mod shell;
+pub mod video_convert;
+pub mod ytdlp;
 
 use crate::config::DockMode;
 use crate::platform::docking::EDGE_OVERHANG;
@@ -64,6 +69,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         + (if show_tabs { shell::NAVBAR_H } else { 0.0 })
         + banner_h
         + browser::TOOLBAR_H
+        + browser::PROGRESS_BAR_H
         + (if s.config.show_bookmarks_bar && !s.config.bookmarks.is_empty() {
             browser::BOOKMARKS_BAR_H
         } else {
@@ -83,6 +89,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Route::Media => media_grid::view(s, p, avail_w, &mut overlays),
         Route::Notes => notes::view(s, p, avail_w, &mut overlays),
         Route::Browser => browser::view(s, p, avail_w, &mut overlays),
+        Route::Fonts => fonts::view(s, p, avail_w, &mut overlays),
+        Route::RemoveBg => removebg::view(s, p, avail_w, &mut overlays),
+        Route::VideoConvert => video_convert::view(s, p, avail_w, &mut overlays),
+        Route::Sfx => sfx::view(s, p, avail_w, &mut overlays),
+        Route::Music | Route::Video => ytdlp::view(s, p, avail_w, &mut overlays),
         Route::Settings(tab) => settings::view(s, p, tab, avail_w, &mut overlays),
     };
 
@@ -145,9 +156,30 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 return true;
             }
             if ev.key == rune::Key::Escape {
+                if s.open_overlay.is_some() {
+                    s.close_overlay();
+                    return true;
+                }
+                if s.pin_ctx_menu.is_some() {
+                    s.pin_ctx_menu = None;
+                    s.sync_webview(s.route == Route::Browser);
+                    return true;
+                }
                 if s.bm_ctx_menu.is_some() {
                     s.bm_ctx_menu = None;
                     s.sync_webview(s.route == Route::Browser);
+                    return true;
+                }
+                if s.item_info_dialog.is_some() {
+                    s.close_item_info();
+                    return true;
+                }
+                if s.tool_update_dialog.is_some() {
+                    s.close_tool_update_dialog();
+                    return true;
+                }
+                if s.yt_confirm_redl.is_some() {
+                    s.yt_confirm_redl = None;
                     return true;
                 }
                 if s.note_delete_confirm.is_some() {
@@ -160,6 +192,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 }
                 if s.palette_open {
                     s.close_palette();
+                    return true;
+                }
+                if s.yt_log_open {
+                    s.yt_log_open = false;
                     return true;
                 }
                 if s.lightbox_id.is_some() {
@@ -243,7 +279,7 @@ mod tests {
         let mut st = AppState::for_headless_test();
         st.premiere_open = true;
         st.dock_attached = true;
-        let mut rt = Runtime::new(st, view, (520.0, 1100.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(st, view, (520.0, 1500.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(rt.find("win-dock").is_some());
 
@@ -654,5 +690,510 @@ mod tests {
         wide.pointer_up(dx, dy);
         wide.frame(0.0);
         assert_eq!(wide.state.notes.notes.len(), 1);
+    }
+
+    #[test]
+    fn browser_error_card_hides_webview_and_exposes_recovery() {
+        let mut st = AppState::for_headless_test();
+        st.route = Route::Browser;
+        st.browser_error = Some(crate::browser::BrowserErrorInfo::new(
+            "Tab crashed",
+            "This page ran out of resources or crashed.",
+            false,
+        ));
+        assert!(!st.webview_should_be_visible());
+
+        let mut rt = Runtime::new(st, view, (520.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("browser-error-card").is_some());
+        assert!(rt.find("br-err-retry").is_some());
+        assert!(rt.find("br-err-home").is_some());
+        assert!(rt.find("br-err-external").is_some());
+    }
+
+    #[test]
+    fn browser_restores_visibility_after_every_popup_closes() {
+        let mut st = AppState::for_headless_test();
+        st.route = Route::Browser;
+        let bounds = (0, 100, 520, 760);
+        st.browser_rect_px.set(bounds);
+        st.webview.set_bounds_and_visible(bounds, true);
+        assert!(st.webview.is_visible());
+
+        // 1) Browser menu popup opens and closes via toggle / close_overlay
+        st.toggle_overlay("br-menu");
+        assert!(!st.webview_should_be_visible());
+        assert!(!st.webview.is_visible());
+        st.close_overlay();
+        assert!(st.webview_should_be_visible());
+        assert!(st.webview.is_visible());
+
+        // 2) Overlay cleared directly (e.g. menu dismissed) -> drain_runtime_events restores it
+        //    EVEN when bounds are unchanged!
+        st.open_overlay = Some("br-downloads".into());
+        st.drain_runtime_events();
+        assert!(!st.webview.is_visible());
+        st.open_overlay = None;
+        st.drain_runtime_events();
+        assert!(st.webview.is_visible());
+
+        // 3) Focusing URL bar with NO matching suggestions does NOT blank the browser
+        st.config.bookmarks.clear();
+        st.config.browser_history.clear();
+        st.browser_url_focused = true;
+        assert!(st.webview_should_be_visible());
+
+        // 4) With matching suggestions, hides while open and restores on close
+        st.config.browser_history.push("https://pexels.com".into());
+        st.browser_url = rune::TextEdit::new("pex");
+        assert!(!st.webview_should_be_visible());
+        st.browser_url_focused = false;
+        st.drain_runtime_events();
+        assert!(st.webview.is_visible());
+
+        // 5) Command palette opens -> hides -> closes -> restored
+        st.open_palette();
+        assert!(!st.webview.is_visible());
+        st.close_palette();
+        assert!(st.webview.is_visible());
+
+        // 6) Transient NavigationError hides WebView; clearing error restores it
+        st.browser_error = Some(crate::browser::BrowserErrorInfo::new(
+            "Timeout",
+            "Took too long",
+            false,
+        ));
+        st.drain_runtime_events();
+        assert!(!st.webview.is_visible());
+        st.browser_error = None;
+        st.drain_runtime_events();
+        assert!(st.webview.is_visible());
+    }
+
+    #[test]
+    fn new_tools_navigate_and_interact_headless() {
+        let mut rt = Runtime::new(
+            AppState::for_headless_test(),
+            view,
+            (540.0, 820.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        // Open Fonts via Home card
+        let (fx, fy) = rt.find("mod-fonts").unwrap();
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.route, Route::Fonts);
+        assert!(rt.find("fonts-view").is_some());
+        assert!(rt.find("fonts-detail").is_some());
+        assert!(rt.find("font-install-btn").is_some());
+        assert!(rt.find("font-download-btn").is_some());
+
+        // Filter category Mono -> JetBrains Mono stays, Inter hidden
+        let (mx, my) = rt.find("font-cat-mono").unwrap();
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.0);
+        let mono_names: Vec<&str> = rt
+            .state
+            .filtered_fonts()
+            .into_iter()
+            .map(|f| f.family.as_str())
+            .collect();
+        assert!(mono_names.contains(&"JetBrains Mono"));
+        assert!(!mono_names.contains(&"Inter"));
+
+        // Go Home -> Remove BG
+        let (hx, hy) = rt.find("crumb-root").unwrap();
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.0);
+        let (rx, ry) = rt.find("mod-removebg").unwrap();
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+        assert_eq!(rt.state.route, Route::RemoveBg);
+        assert!(rt.find("removebg-view").is_some());
+        assert!(rt.find("rmbg-pick-btn").is_some());
+        assert!(rt.find("rmbg-run-btn").is_some());
+
+        // Go Home -> Video Converter
+        let (hx2, hy2) = rt.find("crumb-root").unwrap();
+        rt.pointer_down(hx2, hy2);
+        rt.pointer_up(hx2, hy2);
+        rt.frame(0.0);
+        let (cx, cy) = rt.find("mod-convert").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.route, Route::VideoConvert);
+        assert!(rt.find("convert-view").is_some());
+        assert!(rt.find("vc-add-btn").is_some());
+        assert!(rt.find("vc-run-btn").is_some());
+
+        // Switching to WAV hides codec/res/fps selectors
+        let (wx, wy) = rt.find("vc-fmt-wav").unwrap();
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.vc_format, crate::tools::video_convert::VideoFormat::Wav);
+        assert!(rt.find("vc-mute-btn").is_none());
+    }
+
+    #[test]
+    fn browser_progress_bar_is_reserved_determinate_and_smooth() {
+        let mut st = AppState::for_headless_test();
+        st.route = Route::Browser;
+        let mut rt = Runtime::new(st, view, (520.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        // Reserved slot exists even while idle; bookmarks bar y never shifts.
+        assert!(rt.find("browser-loading-bar").is_some());
+        let (_, bm_y_idle) = rt.find("browser-bookmarks-bar").unwrap();
+
+        rt.update(|s, _| {
+            s.begin_browser_loading();
+            s.set_browser_progress(0.55);
+            s.drain_runtime_events();
+        });
+        rt.frame(0.0);
+        assert!(rt.find("browser-loading-bar").is_some());
+        let (_, bm_y_loading) = rt.find("browser-bookmarks-bar").unwrap();
+        assert!(
+            (bm_y_idle - bm_y_loading).abs() < 0.01,
+            "loading bar shifted bookmarks bar from {bm_y_idle} to {bm_y_loading}"
+        );
+        // Lerped display value smoothly approaches target without snapping instantly.
+        let disp = rt.state.browser_progress_display;
+        assert!(disp > 0.0 && disp < 0.55, "expected smooth lerp, got {disp}");
+        assert!(rt.state.browser_progress_alpha > 0.25);
+
+        // Finishing sets target to 1.0 and schedules fade-out cleanly.
+        rt.update(|s, _| s.finish_browser_loading());
+        assert!(!rt.state.browser_loading);
+        assert_eq!(rt.state.browser_progress_target, 1.0);
+        assert!(rt.state.browser_progress_done_at.is_some());
+    }
+
+    #[test]
+    fn toast_and_bookmark_star_render_cleanly() {
+        let mut st = AppState::for_headless_test();
+        st.route = Route::Browser;
+        st.show_toast("Saved bookmark", false);
+        let mut rt = Runtime::new(st, view, (520.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("toast").is_some());
+        assert!(rt.find("br-bookmark").is_some());
+    }
+
+    #[test]
+    fn sfx_zebra_list_and_playback_progress_render() {
+        use crate::tools::audio_player::{PlaybackSnapshot, PlaybackStatus};
+        use crate::tools::sfx::SfxItem;
+
+        let mut rt = Runtime::new(
+            AppState::for_headless_test(),
+            view,
+            (540.0, 820.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (sx, sy) = rt.find("mod-sfx").unwrap();
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.route, Route::Sfx);
+        assert!(rt.find("sfx-view").is_some());
+        assert!(rt.find("sfx-search-input").is_some());
+        assert!(rt.find("sfx-search-btn").is_some());
+
+        rt.update(|s, _| {
+            s.sfx_loading = false;
+            s.sfx_results = vec![
+                SfxItem {
+                    id: "s1".into(),
+                    title: "Vine Boom".into(),
+                    mp3_url: "https://www.myinstants.com/media/sounds/vine-boom.mp3".into(),
+                    page_url: "https://www.myinstants.com/en/instant/vine-boom/".into(),
+                    accent_hex: Some([255, 0, 0]),
+                    cached_path: None,
+                    saved_path: None,
+                    duration_ms: Some(2000),
+                    byte_size: None,
+                    sha256: None,
+                },
+                SfxItem {
+                    id: "s2".into(),
+                    title: "Bruh".into(),
+                    mp3_url: "https://www.myinstants.com/media/sounds/bruh.mp3".into(),
+                    page_url: "https://www.myinstants.com/en/instant/bruh/".into(),
+                    accent_hex: None,
+                    cached_path: None,
+                    saved_path: None,
+                    duration_ms: Some(1200),
+                    byte_size: None,
+                    sha256: None,
+                },
+            ];
+            s.audio_snap = PlaybackSnapshot {
+                active_id: Some("s1".into()),
+                status: PlaybackStatus::Playing,
+                position_ms: 1000,
+                duration_ms: 2000,
+                updated_at: std::time::Instant::now(),
+                error: None,
+                ended_naturally: false,
+            };
+        });
+        rt.frame(0.0);
+        assert!(rt.find("sfx-row-0").is_some());
+        assert!(rt.find("sfx-row-1").is_some());
+        assert!(rt.find("sfx-play-0").is_some());
+        assert!(rt.find("sfx-save-0").is_some());
+        assert!(rt.find("sfx-prog-0").is_some());
+        assert!(rt.find("sfx-prog-1").is_none());
+        // Bottom now-playing bar was completely removed per user request.
+        assert!(rt.find("sfx-now-playing").is_none());
+
+        // Stop playback -> row progress bar remains visible during fade-out, then disappears cleanly.
+        rt.update(|s, _| s.stop_audio());
+        rt.frame(0.0);
+        assert!(rt.state.sfx_fade.is_some());
+        let (frac, alpha) = rt.state.sfx_display_progress("s1");
+        assert!(frac >= 0.45);
+        assert!(alpha > 0.0);
+        assert!(rt.find("sfx-prog-0").is_some());
+
+        // After fade duration expires, progress bar vanishes.
+        rt.update(|s, _| {
+            s.sfx_fade = Some((
+                "s1".into(),
+                1.0,
+                std::time::Instant::now() - std::time::Duration::from_secs(2),
+            ));
+            s.drain_runtime_events_with_tx(None);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.sfx_fade.is_none());
+        assert!(rt.find("sfx-prog-0").is_none());
+
+        // Opening item info modal renders hero-lerp dialog & closes cleanly.
+        let sfx_sample = rt.state.sfx_results[0].clone();
+        rt.update(|s, _| s.open_sfx_info(sfx_sample, "sfx-row-0"));
+        rt.frame(0.0);
+        assert!(rt.find("item-info-card").is_some());
+        assert!(rt.find("item-info-close").is_some());
+    }
+
+    #[test]
+    fn music_and_video_ytdlp_controls_and_log_popup_work() {
+        use crate::tools::ytdlp::{YtAudioFormat, YtFinishedItem, YtMode};
+
+        let mut rt = Runtime::new(
+            AppState::for_headless_test(),
+            view,
+            (540.0, 820.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (mx, my) = rt.find("mod-music").unwrap();
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.0);
+        assert_eq!(rt.state.route, Route::Music);
+        assert_eq!(rt.state.yt_mode, YtMode::Audio);
+        assert!(rt.find("ytdlp-view").is_some());
+        assert!(rt.find("yt-url-input").is_some());
+        assert!(rt.find("yt-afmt-wav").is_some());
+
+        // Select WAV format
+        let (wx, wy) = rt.find("yt-afmt-wav").unwrap();
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.yt_audio_format, YtAudioFormat::Wav);
+
+        // Switch to Video mode -> shows quality + container buttons
+        let (vx, vy) = rt.find("yt-mode-video").unwrap();
+        rt.pointer_down(vx, vy);
+        rt.pointer_up(vx, vy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.yt_mode, YtMode::Video);
+        assert!(rt.find("yt-vq-1080p").is_some());
+        assert!(rt.find("yt-vc-mp4").is_some());
+
+        // Simulate active progress + log popup + finished audio item fallback icon
+        rt.update(|s, _| {
+            s.yt_finished.clear();
+            s.yt_busy = true;
+            s.yt_phase = "Downloading".into();
+            s.yt_progress_target = 0.62;
+            s.yt_progress_display = 0.62;
+            s.yt_log = vec!["[download] 62.0% of 4.00MiB".into()];
+            s.yt_finished.push((
+                YtFinishedItem {
+                    id: "yt-1".into(),
+                    media_id: "yt:abc123".into(),
+                    source_url: "https://www.youtube.com/watch?v=abc123".into(),
+                    title: "Track One".into(),
+                    path: std::path::PathBuf::from("C:\\tmp\\track.mp3"),
+                    ext: "MP3".into(),
+                    is_audio: true,
+                    byte_size: 4_194_304,
+                    duration_secs: Some(185.0),
+                    cover_bytes: None,
+                },
+                None,
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("yt-progress-stage").is_some());
+        assert!(rt.find("yt-wave-bars").is_some());
+        assert!(rt.find("yt-item-0").is_some());
+        assert!(rt.find("yt-play-0").is_some());
+
+        // Open log popup & verify top-right copy button is present
+        let (lx, ly) = rt.find("yt-log-btn").unwrap();
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.0);
+        assert!(rt.state.yt_log_open);
+        assert!(rt.find("yt-log-card").is_some());
+        assert!(rt.find("yt-log-copy").is_some());
+        assert!(rt.find("yt-log-close").is_some());
+
+        // Close log popup
+        let (cx, cy) = rt.find("yt-log-close").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(!rt.state.yt_log_open);
+
+        // Simulate failure -> useful error message + Copy button rendered
+        rt.update(|s, _| {
+            s.yt_busy = false;
+            s.yt_phase = "Failed".into();
+            s.yt_error = Some("Sign in to confirm you're not a bot — Enable browser cookies in Settings.".into());
+        });
+        rt.frame(0.0);
+        assert!(rt.find("yt-err-row").is_some());
+        assert!(rt.find("yt-err-copy").is_some());
+
+        // Settings -> Browser exposes yt-dlp cookies selector with Waterfox + Chrome forks
+        rt.update(|s, _| s.route = Route::Settings(SettingsTab::Browser));
+        rt.frame(0.0);
+        assert!(rt.find("ytdlp-cookies-row").is_some());
+        assert!(rt.find("ytdlp-cookies-select-trigger").is_some());
+
+        // Home auto-detects YouTube Music links (shows only Audio formats) and YouTube links
+        rt.update(|s, _| {
+            s.route = Route::Home;
+            s.home_query = rune::TextEdit::new("https://music.youtube.com/watch?v=abc123");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("home-mode-seg").is_none());
+        assert!(rt.find("home-yt-controls").is_some());
+        assert!(rt.find("home-yt-afmt-mp3").is_some());
+        assert!(rt.find("home-yt-video").is_none());
+
+        rt.update(|s, _| {
+            s.home_query = rune::TextEdit::new("https://www.youtube.com/watch?v=abc123");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("home-yt-audio").is_some());
+        assert!(rt.find("home-yt-video").is_some());
+
+        // Right-click pin context menu stays open when toggling checkbox items
+        rt.update(|s, _| s.pin_ctx_menu = Some((None, rune::PointerPress { x: 80.0, y: 80.0 })));
+        rt.frame(0.0);
+        let was_pinned = rt.state.config.is_tab_pinned(crate::config::PinnedTab::Notes);
+        let (nx, ny) = rt.find("pin-ctx-notes").unwrap();
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(0.0);
+        assert_eq!(rt.state.config.is_tab_pinned(crate::config::PinnedTab::Notes), !was_pinned);
+        assert!(rt.state.pin_ctx_menu.is_some());
+    }
+
+    #[test]
+    fn preferences_spree_tools_browser_and_api_keys_work() {
+        let mut rt = Runtime::new(
+            AppState::for_headless_test(),
+            view,
+            (620.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        // API key providers default to off
+        assert!(!rt.state.config.is_provider_enabled("pexels"));
+        assert!(!rt.state.config.is_provider_enabled("pixabay"));
+        assert!(!rt.state.config.is_provider_enabled("unsplash"));
+
+        // Disabled API key providers hide their input box in Settings -> Sources
+        rt.update(|s, _| s.route = Route::Settings(SettingsTab::Sources));
+        rt.frame(0.0);
+        assert!(rt.find("src-api-row-pexels").is_some());
+        assert!(rt.find("src-key-pexels").is_none());
+
+        // Enabling Pexels reveals its API key input
+        rt.update(|s, _| {
+            s.config.enabled_providers.insert("pexels".into(), true);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("src-key-pexels").is_some());
+
+        // Browser options are rendered in Settings -> Browser
+        rt.update(|s, _| s.route = Route::Settings(SettingsTab::Browser));
+        rt.frame(0.0);
+        assert!(rt.find("br-popups-row").is_some());
+        assert!(rt.find("br-bookmarks-row").is_some());
+        assert!(rt.find("br-mute-row").is_some());
+        assert!(rt.find("br-zoom-select-trigger").is_some());
+        assert!(rt.find("br-search-engine-select-trigger").is_some());
+        assert!(rt.find("br-home-url-input").is_some());
+        assert!(rt.find("br-clear-data-btn").is_some());
+
+        // Tools settings tab exposes inbuilt tool rows, moved font format selector, and defaults
+        rt.update(|s, _| s.route = Route::Settings(SettingsTab::Tools));
+        rt.frame(0.0);
+        assert!(rt.find("tool-row-ytdlp").is_some());
+        assert!(rt.find("tool-row-ffmpeg").is_some());
+        assert!(rt.find("tools-font-fmt-select-trigger").is_some());
+        assert!(rt.find("tools-yt-afmt-select-trigger").is_some());
+        assert!(rt.find("tools-vc-fmt-select-trigger").is_some());
+        assert!(rt.find("tools-rmbg-engine-select-trigger").is_some());
+        assert!(rt.find("tools-sfx-cache-row").is_some());
+
+        // Update dialog renders cleanly when active
+        rt.update(|s, _| {
+            s.tool_update_dialog = Some(crate::state::ToolUpdateDialog {
+                tool_id: crate::tools::updater::ToolId::YtDlp,
+                busy: false,
+                progress: 1.0,
+                status: "Done".into(),
+                error: None,
+                done_msg: Some("yt-dlp updated".into()),
+            });
+        });
+        rt.frame(0.0);
+        assert!(rt.find("tool-update-card").is_some());
+        assert!(rt.find("tool-upd-close-btn").is_some());
+
+        // Fonts view no longer shows inline TTF/WOFF2 segmented control
+        rt.update(|s, _| {
+            s.tool_update_dialog = None;
+            s.route = Route::Fonts;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("fonts-fmt-seg").is_none());
+
+        // Music view never flashes missing bar before tool probe finishes
+        rt.update(|s, _| {
+            s.tools_probe_done = false;
+            s.yt_bin = None;
+            s.route = Route::Music;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("yt-missing-bar").is_none());
     }
 }

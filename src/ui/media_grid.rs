@@ -25,21 +25,31 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
         }
     };
     let saved_tab_active = s.show_saved;
-    let saved_icon_btn = IconButton::new(&ic::STAR)
+    let saved_icon_btn = row()
+        .key("media-saved-btn")
+        .role("button")
         .label("Saved")
         .help("Saved favorites and custom packs")
-        .variant(if saved_tab_active {
-            IconButtonVariant::Neutral
-        } else {
-            IconButtonVariant::Ghost
-        })
-        .control_size(ControlSize::Regular)
-        .pressed(saved_tab_active)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w(28.0)
+        .h(28.0)
+        .center()
+        .radius(k.radius.sm)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
         .on_press(|s: &mut AppState| {
             s.show_saved = !s.show_saved;
         })
-        .build(k)
-        .key("media-saved-btn");
+        .child(icon_glyph(
+            if saved_tab_active { &ic::STAR_FILLED } else { &ic::STAR },
+            15.0,
+            if saved_tab_active {
+                Color::srgba_u8(250, 204, 21, 255)
+            } else {
+                k.c.icon_muted
+            },
+        ));
 
     let mode_seg = SegmentedControl::new(&["Images", "GIFs"], seg_active)
         .key("media-mode-seg")
@@ -89,6 +99,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
         .trailing(
             el().h(24.0)
                 .w(24.0)
+                .opacity(s.search_morph_t())
                 .center()
                 .child(search_btn),
         )
@@ -113,11 +124,16 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
         .build(k)
         .key("media-search-input");
 
-    let search_bar = el()
+    let morph_spacer = (s.search_morph_cur_w > 0.5 && s.search_morph_t() < 0.999)
+        .then(|| el().w(s.search_morph_cur_w).h(36.0).a11y_hidden());
+    let search_bar = row()
         .key("media-search-anchor")
         .w_full()
         .min_w(0.0)
-        .child(search_input);
+        .gap(0.0)
+        .center_y()
+        .child(el().grow(1.0).min_w(0.0).child(search_input))
+        .children(morph_spacer);
 
     let suggestions = if s.media_search_focused {
         s.recent_suggestions(&s.media_query.text)
@@ -555,7 +571,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
             }
         };
         let empty_ic = if s.show_saved {
-            &ic::STAR
+            &ic::STAR_FILLED
         } else if all_failed || s.search_empty_notice.is_some() {
             &ic::ALERT_TRIANGLE
         } else {
@@ -765,11 +781,24 @@ fn bento_tile(s: &AppState, p: Paint, item: &MediaItem, height: f32) -> El {
         });
 
     if let Some(img) = s.thumbs.get(&item.id) {
+        let fade_alpha = s
+            .thumb_loaded_at
+            .get(&item.id)
+            .map(|at| {
+                let t = (at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                1.0 - (1.0 - t).powi(3)
+            })
+            .unwrap_or(1.0);
+        let mut img_layer = el()
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .opacity(fade_alpha)
+            .a11y_hidden();
         if let Some(ctrl) = s.thumb_anims.get(&item.id) {
-            tile = tile.pixels_fit(&img.controlled(ctrl), SurfaceFit::Fit);
+            img_layer = img_layer.pixels_fit(&img.controlled(ctrl), SurfaceFit::Fit);
         } else {
-            tile = tile.pixels_fit(img.pixels(), SurfaceFit::Fit);
+            img_layer = img_layer.pixels_fit(img.pixels(), SurfaceFit::Fit);
         }
+        tile = tile.child(img_layer);
     }
 
     if show_shimmer {
@@ -815,7 +844,7 @@ fn bento_tile(s: &AppState, p: Paint, item: &MediaItem, height: f32) -> El {
             .hover(Color::srgba_u8(24, 24, 28, 225))
             .on_press(move |s: &mut AppState| s.toggle_favorite(&fav_item))
             .child(icon_glyph(
-                &ic::STAR,
+                if is_fav { &ic::STAR_FILLED } else { &ic::STAR },
                 14.0,
                 if is_fav {
                     Color::srgba_u8(250, 204, 21, 255)
@@ -1010,11 +1039,24 @@ fn media_card(s: &AppState, p: Paint, item: &MediaItem) -> El {
         .center();
 
     if let Some(img) = s.thumbs.get(&item.id) {
+        let fade_alpha = s
+            .thumb_loaded_at
+            .get(&item.id)
+            .map(|at| {
+                let t = (at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                1.0 - (1.0 - t).powi(3)
+            })
+            .unwrap_or(1.0);
+        let mut img_layer = el()
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .opacity(fade_alpha)
+            .a11y_hidden();
         if let Some(ctrl) = s.thumb_anims.get(&item.id) {
-            thumb_box = thumb_box.pixels_fit(&img.controlled(ctrl), SurfaceFit::Fit);
+            img_layer = img_layer.pixels_fit(&img.controlled(ctrl), SurfaceFit::Fit);
         } else {
-            thumb_box = thumb_box.pixels_fit(img.pixels(), SurfaceFit::Fit);
+            img_layer = img_layer.pixels_fit(img.pixels(), SurfaceFit::Fit);
         }
+        thumb_box = thumb_box.child(img_layer);
     }
 
     if show_shimmer {
@@ -1057,15 +1099,29 @@ fn media_card(s: &AppState, p: Paint, item: &MediaItem) -> El {
                 ),
         )
         .child(
-            IconButton::new(&ic::STAR)
+            row()
+                .key(format!("fav-{}", item.id))
+                .role("button")
                 .label(if is_fav { "Unstar" } else { "Save" })
                 .help(if is_fav { "Remove from favorites" } else { "Save to favorites pack" })
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .pressed(is_fav)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w(24.0)
+                .h(24.0)
+                .center()
+                .radius(k.radius.sm)
+                .hover(k.c.hover)
+                .press(k.c.pressed)
                 .on_press(move |s: &mut AppState| s.toggle_favorite(&fav_item))
-                .build(k)
-                .key(format!("fav-{}", item.id)),
+                .child(icon_glyph(
+                    if is_fav { &ic::STAR_FILLED } else { &ic::STAR },
+                    14.0,
+                    if is_fav {
+                        Color::srgba_u8(250, 204, 21, 255)
+                    } else {
+                        k.c.icon_muted
+                    },
+                )),
         );
 
     let mut card = col()
