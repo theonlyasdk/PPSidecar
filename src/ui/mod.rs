@@ -8,12 +8,15 @@ pub mod notes;
 pub mod palette;
 pub mod removebg;
 pub mod settings;
+pub mod settings_apps;
+pub mod settings_shortcuts;
+pub mod settings_ytdlp;
 pub mod sfx;
 pub mod shell;
 pub mod video_convert;
 pub mod ytdlp;
 
-use crate::config::DockMode;
+use crate::config::{DockMode, ShortcutAction, SidebarPosition, TabBarPosition};
 use crate::platform::docking::EDGE_OVERHANG;
 use crate::state::{AppState, Route};
 use rune::{Cx, El, Tx, col, row};
@@ -32,16 +35,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let insets = cx.chrome_insets();
     let p = components::Paint { k, hair };
 
-    // Only collapse into an edge strip when actively docked to a running Premiere Pro.
-    if s.collapsed_ui && s.dock_attached && s.premiere_open && s.config.dock_mode != DockMode::Off {
+    // Collapse into an edge strip whenever actively docked (to a target app OR standalone screen edge).
+    if s.collapsed_ui && s.dock_attached && s.config.dock_mode != DockMode::Off {
         // Hide native caption button glyphs so they never overlap the narrow edge strip.
         cx.caption_color(rune::Color::TRANSPARENT);
         return shell::collapsed_strip(s, p, zoom);
     }
 
-    // Only reserve edge overhang when docked flush against the monitor edge — eliminates any
+    // Only reserve edge overhang when docked flush against the monitor edge - eliminates any
     // blank right-edge gap on standalone or floating host windows.
-    let active_dock = s.dock_attached && s.premiere_open && s.has_edge_overhang;
+    let active_dock = s.dock_attached && s.has_edge_overhang;
     let left_overhang = if active_dock && s.config.dock_mode == DockMode::Left {
         EDGE_OVERHANG as f32 / zoom
     } else {
@@ -54,11 +57,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
 
     let show_tabs = !s.sidebar_open && !s.config.pinned_tabs.is_empty();
+    let tab_top = show_tabs && s.config.tab_bar_position == TabBarPosition::Top;
+    let tab_bottom = show_tabs && s.config.tab_bar_position == TabBarPosition::Bottom;
     let rail_w = if s.sidebar_open {
         shell::LEFT_RAIL_W
     } else {
         0.0
     };
+    let rail_right = s.sidebar_open && s.config.sidebar_position == SidebarPosition::Right;
     let avail_w = (win_size.0 - left_overhang - right_overhang - rail_w).max(120.0);
 
     let banner = shell::startup_banner(s, p);
@@ -66,7 +72,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     // Fallback WebView2 bounds before `on_layout_tx` fires on first frame.
     let br_top_pt = shell::TITLEBAR_H
-        + (if show_tabs { shell::NAVBAR_H } else { 0.0 })
+        + (if tab_top { shell::NAVBAR_H } else { 0.0 })
         + banner_h
         + browser::TOOLBAR_H
         + browser::PROGRESS_BAR_H
@@ -75,11 +81,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         } else {
             0.0
         });
-    let br_left_px = ((left_overhang + rail_w) * eff_scale).round() as i32;
+    let br_left_pt = left_overhang + (if s.sidebar_open && !rail_right { rail_w } else { 0.0 });
+    let br_right_pt = (win_size.0 - right_overhang - (if rail_right { rail_w } else { 0.0 }))
+        .max(br_left_pt + 80.0);
+    let br_bottom_pt = (win_size.1 - (if tab_bottom { shell::NAVBAR_H } else { 0.0 }))
+        .max(br_top_pt + 80.0);
+    let br_left_px = (br_left_pt * eff_scale).round() as i32;
     let br_top_px = (br_top_pt * eff_scale).round() as i32;
-    let br_right_px = ((win_size.0 - right_overhang).max(left_overhang + rail_w + 80.0) * eff_scale)
-        .round() as i32;
-    let br_bottom_px = (win_size.1.max(br_top_pt + 80.0) * eff_scale).round() as i32;
+    let br_right_px = (br_right_pt * eff_scale).round() as i32;
+    let br_bottom_px = (br_bottom_pt * eff_scale).round() as i32;
     s.browser_rect_px
         .set((br_left_px, br_top_px, br_right_px, br_bottom_px));
 
@@ -103,13 +113,42 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if s.palette_open {
         overlays.push(palette::overlay(s, p));
     }
+    if s.yt_cookie_picker_open {
+        overlays.push(settings_ytdlp::cookie_picker_overlay(s, p));
+    }
 
-    let workspace = row()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .children(s.sidebar_open.then(|| shell::left_rail(s, p)))
-        .child(body);
+    let workspace = if rail_right {
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(body)
+            .children(
+                s.sidebar_open
+                    .then(|| rune::el().key("rail-slot-right").h_full().child(shell::left_rail(s, p))),
+            )
+    } else {
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .children(
+                s.sidebar_open
+                    .then(|| rune::el().key("rail-slot-left").h_full().child(shell::left_rail(s, p))),
+            )
+            .child(body)
+    };
+
+    let nav_top = if tab_top {
+        nav.map(|n| rune::el().key("nav-slot-top").w_full().child(n))
+    } else {
+        None
+    };
+    let nav_bottom = if tab_bottom {
+        show_tabs.then(|| rune::el().key("nav-slot-bottom").w_full().child(shell::navbar(s, p)))
+    } else {
+        None
+    };
 
     let window = col()
         .key("ppsidecar-root")
@@ -119,41 +158,74 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .pr(right_overhang)
         .fill(p.k.c.bg_base)
         .on_key_preview(|s: &mut AppState, ev, tx: &mut Tx| {
-            let is_k = matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("k"));
-            if is_k && ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt {
-                if s.palette_open {
-                    s.close_palette();
-                } else {
-                    s.open_palette();
-                }
-                return true;
-            }
-            if s.shortcut_recording {
-                if ev.key == rune::Key::Escape {
-                    s.shortcut_recording = false;
-                    return true;
-                }
-                let key_name = match &ev.key {
+            let key_token = |k: &rune::Key| -> Option<String> {
+                match k {
+                    rune::Key::Command(ch) => Some(ch.to_ascii_lowercase().to_string()),
                     rune::Key::Text(t) if t == " " => Some("space".to_string()),
                     rune::Key::Text(t) if !t.trim().is_empty() => Some(t.trim().to_lowercase()),
+                    rune::Key::Function(n) => Some(format!("f{n}")),
                     rune::Key::Tab => Some("tab".to_string()),
                     rune::Key::Enter => Some("enter".to_string()),
+                    rune::Key::Backspace => Some("backspace".to_string()),
+                    rune::Key::Delete => Some("delete".to_string()),
+                    rune::Key::Home => Some("home".to_string()),
+                    rune::Key::End => Some("end".to_string()),
+                    rune::Key::PageUp => Some("pageup".to_string()),
+                    rune::Key::PageDown => Some("pagedown".to_string()),
+                    rune::Key::Left => Some("left".to_string()),
+                    rune::Key::Right => Some("right".to_string()),
+                    rune::Key::Up => Some("up".to_string()),
+                    rune::Key::Down => Some("down".to_string()),
                     _ => None,
-                };
-                if let Some(kname) = key_name {
-                    if ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
+                }
+            };
+
+            if s.shortcut_recording || s.shortcut_recording_action.is_some() {
+                if ev.key == rune::Key::Escape {
+                    s.shortcut_recording = false;
+                    s.shortcut_recording_action = None;
+                    return true;
+                }
+                if let Some(kname) = key_token(&ev.key) {
+                    let is_fn = matches!(ev.key, rune::Key::Function(_));
+                    let has_ctrl = ev.mods.ctrl || ev.mods.cmd || matches!(ev.key, rune::Key::Command(_));
+                    if is_fn || has_ctrl || ev.mods.alt || ev.mods.shift {
                         let mut parts = Vec::new();
-                        if ev.mods.ctrl { parts.push("ctrl"); }
+                        if has_ctrl { parts.push("ctrl"); }
                         if ev.mods.alt { parts.push("alt"); }
                         if ev.mods.shift { parts.push("shift"); }
                         parts.push(&kname);
                         let chord = parts.join("+");
+                        let target = s
+                            .shortcut_recording_action
+                            .take()
+                            .unwrap_or(ShortcutAction::ToggleWindow);
                         s.shortcut_recording = false;
-                        s.set_global_hotkey(&chord);
+                        s.set_shortcut(target, &chord);
                         return true;
                     }
                 }
                 return true;
+            }
+
+            // Dispatch customizable in-app shortcuts (when Ctrl/Alt or F-key is pressed).
+            if let Some(kname) = key_token(&ev.key) {
+                let is_fn = matches!(ev.key, rune::Key::Function(_));
+                let has_ctrl = ev.mods.ctrl || ev.mods.cmd || matches!(ev.key, rune::Key::Command(_));
+                if is_fn || has_ctrl || ev.mods.alt {
+                    let mut parts = Vec::new();
+                    if has_ctrl { parts.push("ctrl"); }
+                    if ev.mods.alt { parts.push("alt"); }
+                    if ev.mods.shift { parts.push("shift"); }
+                    parts.push(&kname);
+                    let chord = parts.join("+");
+                    for action in ShortcutAction::ALL {
+                        if !action.is_global() && s.config.shortcut_for(action) == chord {
+                            s.trigger_shortcut_action(action, Some(tx));
+                            return true;
+                        }
+                    }
+                }
             }
             if ev.key == rune::Key::Escape {
                 if s.open_overlay.is_some() {
@@ -198,6 +270,24 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     s.yt_log_open = false;
                     return true;
                 }
+                if s.font_detail_open {
+                    s.close_font_detail();
+                    return true;
+                }
+                if s.yt_cookie_picker_open {
+                    s.yt_cookie_picker_open = false;
+                    s.sync_webview(s.route == Route::Browser);
+                    return true;
+                }
+                if s.yt_paste_cookies_open {
+                    s.yt_paste_cookies_open = false;
+                    s.sync_webview(s.route == Route::Browser);
+                    return true;
+                }
+                if s.apps_picker_open {
+                    s.close_apps_picker();
+                    return true;
+                }
                 if s.lightbox_id.is_some() {
                     s.close_lightbox(tx);
                     return true;
@@ -215,9 +305,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             false
         })
         .child(title)
-        .children(nav)
+        .children(nav_top)
         .children(banner)
         .child(workspace)
+        .children(nav_bottom)
         .children(shell::toast_overlay(s, p));
 
     rune_kit::root(window, overlays)
@@ -241,8 +332,11 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.route, Route::Home);
         assert!(rt.find("navbar").is_some());
-        // Dock button MUST be hidden when Premiere Pro is not open
-        assert!(rt.find("win-dock").is_none());
+        // Dock button MUST always be visible next to sidebar button (even with no target app open)
+        assert!(rt.find("win-dock").is_some());
+        let (sbx, _) = rt.find("title-sidebar-btn").unwrap();
+        let (dkx, _) = rt.find("win-dock").unwrap();
+        assert!(dkx > sbx && dkx - sbx <= 44.0, "win-dock should sit directly next to sidebar btn");
 
         for (key, expected) in [
             ("nav-media", Route::Media),
@@ -787,9 +881,19 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.route, Route::Fonts);
         assert!(rt.find("fonts-view").is_some());
+        assert!(rt.find("fonts-detail").is_none());
+        let (r0x, r0y) = rt.find("font-row-0").unwrap();
+        rt.pointer_down(r0x, r0y);
+        rt.pointer_up(r0x, r0y);
+        rt.frame(0.0);
         assert!(rt.find("fonts-detail").is_some());
         assert!(rt.find("font-install-btn").is_some());
         assert!(rt.find("font-download-btn").is_some());
+        let (clx, cly) = rt.find("font-detail-close").unwrap();
+        rt.pointer_down(clx, cly);
+        rt.pointer_up(clx, cly);
+        rt.frame(0.0);
+        assert!(rt.find("fonts-detail").is_none());
 
         // Filter category Mono -> JetBrains Mono stays, Inter hidden
         let (mx, my) = rt.find("font-cat-mono").unwrap();
@@ -1043,6 +1147,13 @@ mod tests {
                     byte_size: 4_194_304,
                     duration_secs: Some(185.0),
                     cover_bytes: None,
+                    failed: false,
+                    error: None,
+                    audio_format: None,
+                    video_quality: None,
+                    video_container: None,
+                    log_tail: Vec::new(),
+                    probe: None,
                 },
                 None,
             ));
@@ -1074,17 +1185,23 @@ mod tests {
         rt.update(|s, _| {
             s.yt_busy = false;
             s.yt_phase = "Failed".into();
-            s.yt_error = Some("Sign in to confirm you're not a bot — Enable browser cookies in Settings.".into());
+            s.yt_error = Some("Sign in to confirm you're not a bot. Enable browser cookies in Settings.".into());
         });
         rt.frame(0.0);
         assert!(rt.find("yt-err-row").is_some());
         assert!(rt.find("yt-err-copy").is_some());
 
-        // Settings -> Browser exposes yt-dlp cookies selector with Waterfox + Chrome forks
+        // Settings -> Browser links straight to dedicated Settings -> yt-dlp section
         rt.update(|s, _| s.route = Route::Settings(SettingsTab::Browser));
         rt.frame(0.0);
         assert!(rt.find("ytdlp-cookies-row").is_some());
-        assert!(rt.find("ytdlp-cookies-select-trigger").is_some());
+        assert!(rt.find("br-open-ytdlp-btn").is_some());
+
+        // Settings -> yt-dlp exposes compact searchable cookie picker + command preview
+        rt.update(|s, _| s.route = Route::Settings(SettingsTab::YtDlp));
+        rt.frame(0.0);
+        assert!(rt.find("ytdlp-cookies-card").is_some());
+        assert!(rt.find("ytdlp-cookie-picker-btn").is_some());
 
         // Home auto-detects YouTube Music links (shows only Audio formats) and YouTube links
         rt.update(|s, _| {
@@ -1164,19 +1281,51 @@ mod tests {
         assert!(rt.find("tools-rmbg-engine-select-trigger").is_some());
         assert!(rt.find("tools-sfx-cache-row").is_some());
 
-        // Update dialog renders cleanly when active
+        // Update dialog renders cleanly when active and interior clicks do not close it
         rt.update(|s, _| {
             s.tool_update_dialog = Some(crate::state::ToolUpdateDialog {
                 tool_id: crate::tools::updater::ToolId::YtDlp,
                 busy: false,
                 progress: 1.0,
-                status: "Done".into(),
+                step: "Done".into(),
+                detail: "yt-dlp ready".into(),
+                log: vec!["Step 1/2 ok".into()],
+                log_open: true,
+                copied_at: None,
                 error: None,
                 done_msg: Some("yt-dlp updated".into()),
+                up_to_date_version: None,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
         });
         rt.frame(0.0);
-        assert!(rt.find("tool-update-card").is_some());
+        let (cx, cy) = rt.find("tool-update-card").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(rt.state.tool_update_dialog.is_some());
+        assert!(rt.find("tool-upd-close-btn").is_some());
+        assert!(rt.find("tool-upd-log-body").is_some());
+
+        // When already up to date, dialog informs user and exposes "Update anyway"
+        rt.update(|s, _| {
+            s.tool_update_dialog = Some(crate::state::ToolUpdateDialog {
+                tool_id: crate::tools::updater::ToolId::YtDlp,
+                busy: false,
+                progress: 1.0,
+                step: "Up to date".into(),
+                detail: "yt-dlp is already on the latest version (2026.12.12).".into(),
+                log: vec!["Already up to date.".into()],
+                log_open: false,
+                copied_at: None,
+                error: None,
+                done_msg: None,
+                up_to_date_version: Some("2026.12.12".into()),
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
+        });
+        rt.frame(0.0);
+        assert!(rt.find("tool-upd-force-btn").is_some(), "must offer Update anyway button");
         assert!(rt.find("tool-upd-close-btn").is_some());
 
         // Fonts view no longer shows inline TTF/WOFF2 segmented control
@@ -1195,5 +1344,426 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("yt-missing-bar").is_none());
+    }
+
+    #[test]
+    fn ytdlp_log_dialog_ignores_inner_clicks_and_failed_items_show_retry() {
+        let mut st = AppState::for_headless_test();
+        assert!(st.config.sfx_auto_cache, "sfx_auto_cache must default to true");
+        st.route = Route::Music;
+        st.yt_log_open = true;
+        st.yt_log = vec![
+            "─── Audio · https://youtube.com/watch?v=Bf6b-TwhF3A ───".into(),
+            "ERROR: Sign in to confirm you're not a bot.".into(),
+        ];
+        st.yt_last_failed_url = Some("https://youtube.com/watch?v=Bf6b-TwhF3A".into());
+        st.yt_finished.push((
+            crate::tools::ytdlp::YtFinishedItem {
+                id: "yt-fail-1".into(),
+                media_id: "yt:Bf6b-TwhF3A".into(),
+                source_url: "https://youtube.com/watch?v=Bf6b-TwhF3A".into(),
+                title: "https://youtube.com/watch?v=Bf6b-TwhF3A".into(),
+                path: std::path::PathBuf::new(),
+                ext: "MP3".into(),
+                is_audio: true,
+                byte_size: 0,
+                duration_secs: None,
+                cover_bytes: None,
+                failed: true,
+                error: Some("Sign in to confirm you're not a bot".into()),
+                audio_format: Some(crate::tools::ytdlp::YtAudioFormat::Mp3),
+                video_quality: Some(crate::tools::ytdlp::YtVideoQuality::Best),
+                video_container: Some(crate::tools::ytdlp::YtVideoContainer::Mp4),
+                log_tail: vec!["ERROR: bot check".into()],
+                probe: None,
+            },
+            None,
+        ));
+        st.show_toast(
+            "Sign in to confirm you're not a bot. See https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp for a very long overflowing message that must be clamped cleanly.",
+            true,
+        );
+
+        let mut rt = Runtime::new(st, view, (520.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Clicking inside yt-log-card / yt-log-body MUST NOT close it
+        let (lx, ly) = rt.find("yt-log-body").unwrap();
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.0);
+        assert!(rt.state.yt_log_open, "clicking inside log body must keep dialog open");
+        // Dragging text selection from inside log body to outside card MUST NOT close it
+        rt.pointer_down(lx, ly);
+        rt.pointer_move(4.0, 4.0);
+        rt.pointer_up(4.0, 4.0);
+        rt.frame(0.0);
+        assert!(rt.state.yt_log_open, "dragging selection from log body outside must keep dialog open");
+        assert!(rt.find("yt-log-retry").is_some());
+        assert!(rt.find("yt-log-clear").is_some());
+
+        // Clicking outside on scrim (top-left padding corner) MUST close it
+        rt.pointer_down(4.0, 4.0);
+        rt.pointer_up(4.0, 4.0);
+        rt.frame(0.0);
+        assert!(!rt.state.yt_log_open, "clicking scrim outside must close log dialog");
+
+        // Failed item renders retry + error log buttons
+        assert!(rt.find("yt-retry-0").is_some());
+        assert!(rt.find("yt-flog-0").is_some());
+        assert!(rt.find("yt-cookies-pill").is_some());
+        assert!(rt.find("yt-settings-btn").is_some());
+        assert!(rt.find("toast-copy-btn").is_some());
+        assert!(rt.find("toast-close-btn").is_some());
+
+        // Dedicated Settings -> yt-dlp section renders compact picker + searchable dialog incl. Waterfox
+        rt.update(|s, _| {
+            s.route = Route::Settings(SettingsTab::YtDlp);
+            s.config.ytdlp_cookies_browser = crate::config::YtCookiesBrowser::Waterfox;
+            s.sync_yt_cmd_preview();
+            s.yt_cookie_picker_open = true;
+        });
+        rt.frame(0.0);
+        let rect_of = |rt: &rune::Runtime<AppState>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("missing element {key:?}"))
+        };
+        let card_r = rect_of(&rt, "ytdlp-cookie-picker-card");
+        let list_r = rect_of(&rt, "ytdlp-cookie-picker-list");
+        let wf_r = rect_of(&rt, "ytdlp-br-waterfox");
+        assert!(list_r[3] >= 200.0, "cookie picker list collapsed: rect={list_r:?}");
+        assert!(wf_r[3] >= 24.0, "waterfox row collapsed: rect={wf_r:?}");
+        assert!(
+            wf_r[1] >= card_r[1] && wf_r[1] + wf_r[3] <= card_r[1] + card_r[3],
+            "waterfox row outside picker card: wf={wf_r:?}, card={card_r:?}"
+        );
+
+        // Verify status text never overlaps Rescan / Test cookies buttons
+        rt.update(|s, _| s.yt_cookie_picker_open = false);
+        rt.frame(0.0);
+        let status_r = rect_of(&rt, "ytdlp-cookie-verify-status");
+        let rescan_r = rect_of(&rt, "ytdlp-rescan-browsers");
+        let test_r = rect_of(&rt, "ytdlp-test-cookies-btn");
+        assert!(
+            status_r[1] + status_r[3] <= rescan_r[1] + 1.0
+                && status_r[1] + status_r[3] <= test_r[1] + 1.0,
+            "verify status overlaps buttons: status={status_r:?}, rescan={rescan_r:?}, test={test_r:?}"
+        );
+
+        // Command preview TextArea actually wraps onto multiple lines inside its card
+        let cmd_card_r = rect_of(&rt, "ytdlp-cmd-preview");
+        let cmd_box_r = rect_of(&rt, "ytdlp-cmd-preview-box");
+        assert!(
+            cmd_box_r[3] >= 40.0,
+            "command preview did not wrap to multiple lines: rect={cmd_box_r:?}"
+        );
+        assert!(
+            cmd_box_r[0] + cmd_box_r[2] <= cmd_card_r[0] + cmd_card_r[2] + 1.0,
+            "command preview overflows card: box={cmd_box_r:?}, card={cmd_card_r:?}"
+        );
+
+        // Music/Video view: taller waveform, Recent header with view toggle, Grid mode works
+        rt.update(|s, _| {
+            s.route = Route::Music;
+            s.yt_progress_display = 1.0;
+            s.yt_phase = "Done".into();
+            s.yt_error = None;
+            s.config.ytdlp_grid_view = true;
+        });
+        rt.frame(0.0);
+        let wave_r = rect_of(&rt, "yt-wave-bars");
+        assert!(wave_r[3] >= 70.0, "waveform should be taller: rect={wave_r:?}");
+        let toggle_r = rect_of(&rt, "yt-view-toggle");
+        assert!(toggle_r[2] >= 40.0 && toggle_r[3] >= 20.0, "view toggle collapsed: {toggle_r:?}");
+        let grid_r = rect_of(&rt, "yt-finished-grid");
+        assert!(grid_r[3] >= 60.0, "recent grid collapsed: {grid_r:?}");
+    }
+
+    #[test]
+    fn layout_positions_dock_toggle_apps_shortcuts_and_icon_buttons() {
+        use crate::config::{ShortcutAction, SidebarPosition, TabBarPosition};
+
+        let mut st = AppState::for_headless_test();
+        st.config.ui_scale = 1.0;
+        st.running_apps.push(crate::platform::win32::RunningApp {
+            name: "Blender".into(),
+            exe: "blender.exe".into(),
+            title: "Blender 4.2".into(),
+            exe_path: String::new(),
+        });
+        let win_w = 540.0;
+        let win_h = 820.0;
+        let mut rt = Runtime::new(st, view, (win_w, win_h), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let rect_of = |rt: &rune::Runtime<AppState>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("missing element {key:?}"))
+        };
+
+        // 1. Tab bar Top vs Bottom + WebView2 rect bounds
+        let nav_top = rect_of(&rt, "navbar");
+        assert!(nav_top[1] >= 36.0 && nav_top[1] <= 42.0, "tab bar top rect={nav_top:?}");
+        rt.update(|s, _| s.set_tab_bar_position(TabBarPosition::Bottom));
+        rt.frame(0.0);
+        let nav_bot = rect_of(&rt, "navbar");
+        assert!(
+            nav_bot[1] >= win_h - 40.0,
+            "tab bar bottom should sit at bottom: rect={nav_bot:?}"
+        );
+        assert!(rt.state.browser_rect_px.get().3 <= (win_h - 30.0) as i32);
+
+        // 2. Sidebar Left vs Right
+        rt.update(|s, _| {
+            s.sidebar_open = true;
+            s.set_sidebar_position(SidebarPosition::Left);
+        });
+        rt.frame(0.0);
+        let rail_l = rect_of(&rt, "left-rail");
+        assert!(rail_l[0] <= 2.0, "left rail should sit at x=0: {rail_l:?}");
+        rt.update(|s, _| s.set_sidebar_position(SidebarPosition::Right));
+        rt.frame(0.0);
+        let rail_r = rect_of(&rt, "left-rail");
+        assert!(
+            rail_r[0] >= win_w - shell::LEFT_RAIL_W - 2.0,
+            "right rail should sit at right edge: {rail_r:?}"
+        );
+        assert!(rt.state.browser_rect_px.get().2 <= (win_w - shell::LEFT_RAIL_W + 2.0) as i32);
+
+        // 3. Top-bar Dock toggle works WITHOUT any target app open
+        assert!(!rt.state.premiere_open);
+        rt.update(|s, _| s.set_dock_position(DockMode::Top));
+        let (dx, dy) = rt.find("win-dock").unwrap();
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.config.dock_mode, DockMode::Top);
+        assert!(rt.state.config.dock_pinned);
+
+        // Horizontal collapsed strip renders horizontally when docked Top
+        rt.update(|s, _| {
+            s.dock_attached = true;
+            s.set_collapsed(true);
+        });
+        rt.frame(0.0);
+        let strip_r = rect_of(&rt, "collapsed-strip");
+        assert!(
+            strip_r[2] >= win_w - 2.0 && strip_r[3] <= 50.0,
+            "top collapsed strip must be horizontal: {strip_r:?}"
+        );
+        rt.update(|s, _| s.set_collapsed(false));
+
+        // 4. Target Apps settings & running apps picker
+        rt.update(|s, _| {
+            s.sidebar_open = false;
+            s.route = Route::Settings(SettingsTab::Apps);
+            s.apps_picker_open = true;
+        });
+        rt.frame(0.0);
+        let picker_list = rect_of(&rt, "apps-picker-list");
+        assert!(picker_list[3] >= 200.0, "apps picker list collapsed: {picker_list:?}");
+        let (bx, by) = rt.find("apps-pick-blender.exe").unwrap();
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+        assert!(!rt.state.apps_picker_open);
+        assert!(rt.state.config.target_apps.iter().any(|a| a.exe == "blender.exe"));
+
+        // 5. Shortcuts settings & custom dock shortcut
+        rt.update(|s, _| s.route = Route::Settings(SettingsTab::Shortcuts));
+        rt.frame(0.0);
+        assert!(rt.find("sc-bind-toggle_dock").is_some());
+        assert_eq!(
+            rt.state.config.shortcut_for(ShortcutAction::ToggleDock),
+            "ctrl+shift+d"
+        );
+        rt.update(|s, _| s.set_shortcut(ShortcutAction::ToggleDock, "ctrl+alt+z"));
+        assert_eq!(
+            rt.state.config.shortcut_for(ShortcutAction::ToggleDock),
+            "ctrl+alt+z"
+        );
+
+        // 6. Python/tool setup dialog uses compact icon buttons instead of "Hide CLI" / "Copy log" text
+        rt.update(|s, _| {
+            s.tool_update_dialog = Some(crate::state::ToolUpdateDialog {
+                tool_id: crate::tools::updater::ToolId::Rembg,
+                busy: true,
+                progress: 0.45,
+                step: "Installing packages".into(),
+                detail: "pip install rembg".into(),
+                log: vec!["$ pip install rembg".into()],
+                log_open: true,
+                copied_at: None,
+                error: None,
+                done_msg: None,
+                up_to_date_version: None,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
+        });
+        rt.frame(0.0);
+        let log_icon_r = rect_of(&rt, "tool-upd-toggle-log");
+        let copy_icon_r = rect_of(&rt, "tool-upd-copy-btn");
+        assert!(
+            log_icon_r[2] <= 34.0 && log_icon_r[3] <= 34.0,
+            "tool-upd-toggle-log should be a compact icon button, got {log_icon_r:?}"
+        );
+        assert!(
+            copy_icon_r[2] <= 34.0 && copy_icon_r[3] <= 34.0,
+            "tool-upd-copy-btn should be a compact icon button, got {copy_icon_r:?}"
+        );
+    }
+
+    #[test]
+    fn ytdlp_grid_aspect_toggle_details_cookie_pill_and_apps_icons() {
+        use crate::tools::ytdlp::{
+            YtAudioFormat, YtFinishedItem, YtVideoContainer, YtVideoQuality,
+            format_codec_and_quality_rows,
+        };
+
+        let mut st = AppState::for_headless_test();
+        st.config.ui_scale = 1.0;
+        st.route = Route::Music;
+        st.config.ytdlp_grid_view = false;
+        st.yt_finished = vec![
+            (
+                YtFinishedItem {
+                    id: "yt-a1".into(),
+                    media_id: "yt:a1".into(),
+                    source_url: "https://music.youtube.com/watch?v=a1".into(),
+                    title: "Your Reality".into(),
+                    path: std::path::PathBuf::from("C:\\tmp\\reality.mp3"),
+                    ext: "MP3".into(),
+                    is_audio: true,
+                    byte_size: 5_976_883,
+                    duration_secs: Some(181.0),
+                    cover_bytes: None,
+                    failed: false,
+                    error: None,
+                    audio_format: Some(YtAudioFormat::Mp3),
+                    video_quality: None,
+                    video_container: None,
+                    log_tail: Vec::new(),
+                    probe: None,
+                },
+                None,
+            ),
+            (
+                YtFinishedItem {
+                    id: "yt-v1".into(),
+                    media_id: "yt:v1".into(),
+                    source_url: "https://youtube.com/watch?v=v1".into(),
+                    title: "Clip One".into(),
+                    path: std::path::PathBuf::from("C:\\tmp\\clip.mp4"),
+                    ext: "MP4".into(),
+                    is_audio: false,
+                    byte_size: 7_235_174,
+                    duration_secs: Some(36.0),
+                    cover_bytes: None,
+                    failed: false,
+                    error: None,
+                    audio_format: None,
+                    video_quality: Some(YtVideoQuality::Q1080),
+                    video_container: Some(YtVideoContainer::Mp4),
+                    log_tail: Vec::new(),
+                    probe: None,
+                },
+                None,
+            ),
+        ];
+
+        let mut rt = Runtime::new(st, view, (540.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let rect_of = |rt: &rune::Runtime<AppState>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("missing element {key:?}"))
+        };
+
+        // 1. Toggle container has inner padding around selected button
+        let tog_r = rect_of(&rt, "yt-view-toggle");
+        let list_btn_r = rect_of(&rt, "yt-view-list");
+        assert!(
+            list_btn_r[0] - tog_r[0] >= 2.5 && list_btn_r[1] - tog_r[1] >= 2.5,
+            "toggle should have container padding: tog={tog_r:?}, btn={list_btn_r:?}"
+        );
+
+        // 2. List thumbnail exists, clicking grid button hero-animates smoothly to 16:9 aspect ratio
+        assert!(rt.find("yt-thumb-list-yt-a1").is_some());
+        let (gx, gy) = rt.find("yt-view-grid").unwrap();
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
+        rt.frame(0.05);
+        assert!(rt.state.config.ytdlp_grid_view);
+        let mid_thumb = rect_of(&rt, "yt-thumb-grid-yt-a1");
+        assert!(mid_thumb[2] > 50.0, "hero thumb should be growing mid-flight: {mid_thumb:?}");
+        for _ in 0..8 {
+            rt.frame(0.1);
+        }
+        let grid_thumb = rect_of(&rt, "yt-thumb-grid-yt-a1");
+        let ratio = grid_thumb[2] / grid_thumb[3].max(1.0);
+        assert!(
+            (ratio - (16.0 / 9.0)).abs() < 0.15,
+            "grid thumb should be 16:9 aspect ratio, got {grid_thumb:?} (ratio={ratio})"
+        );
+
+        // 3. Clicking Cookies pill opens cookie picker directly on Music route
+        let (cx, cy) = rt.find("yt-cookies-pill").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(rt.state.yt_cookie_picker_open);
+        assert_eq!(rt.state.route, Route::Music);
+        assert!(rt.find("ytdlp-cookie-picker-card").is_some());
+
+        // 4. Format-specific codec & quality info for all supported audio & video formats
+        for (ext, is_audio) in [
+            ("MP3", true),
+            ("M4A", true),
+            ("WAV", true),
+            ("FLAC", true),
+            ("OPUS", true),
+            ("MP4", false),
+            ("MKV", false),
+            ("WEBM", false),
+            ("MOV", false),
+        ] {
+            let sample = YtFinishedItem {
+                id: format!("id-{ext}"),
+                media_id: format!("m-{ext}"),
+                source_url: String::new(),
+                title: format!("Sample {ext}"),
+                path: std::path::PathBuf::new(),
+                ext: ext.into(),
+                is_audio,
+                byte_size: 2_000_000,
+                duration_secs: Some(60.0),
+                cover_bytes: None,
+                failed: false,
+                error: None,
+                audio_format: None,
+                video_quality: Some(YtVideoQuality::Q1080),
+                video_container: None,
+                log_tail: Vec::new(),
+                probe: None,
+            };
+            let rows = format_codec_and_quality_rows(&sample);
+            if is_audio {
+                assert!(rows.iter().any(|(k, _)| *k == "Codec"), "missing Codec for {ext}");
+                assert!(rows.iter().any(|(k, _)| *k == "Quality"), "missing Quality for {ext}");
+            } else {
+                assert!(rows.iter().any(|(k, _)| *k == "Video"), "missing Video for {ext}");
+                assert!(rows.iter().any(|(k, _)| *k == "Audio"), "missing Audio for {ext}");
+                assert!(rows.iter().any(|(k, _)| *k == "Quality"), "missing Quality for {ext}");
+            }
+        }
     }
 }

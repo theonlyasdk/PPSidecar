@@ -441,6 +441,11 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                             .variant(ButtonVariant::Contrast)
                             .icon(if fatal { &ic::REFRESH_CW } else { &ic::ROTATE_CW })
                             .control_size(ControlSize::Small)
+                            .help(if fatal {
+                                "Restart browser: relaunch the embedded browser engine"
+                            } else {
+                                "Retry: reload the current page"
+                            })
                             .on_press(move |s: &mut AppState| {
                                 if fatal {
                                     s.restart_browser();
@@ -456,6 +461,7 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
                             .variant(ButtonVariant::Neutral)
                             .icon(&ic::HOME)
                             .control_size(ControlSize::Small)
+                            .help("Home: navigate the browser back to your start page")
                             .on_press(|s: &mut AppState| {
                                 s.browser_url =
                                     rune::TextEdit::new("https://www.google.com/imghp");

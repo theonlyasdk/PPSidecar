@@ -32,11 +32,11 @@ pub const HOTKEY_PRESETS: &[(&str, &str)] = &[
 
 pub fn hotkey_label(chord: &str) -> String {
     let lower = chord.trim().to_lowercase();
+    if lower.is_empty() {
+        return "Unbound".to_string();
+    }
     if let Some((_, l)) = HOTKEY_PRESETS.iter().find(|(c, _)| *c == lower) {
         return (*l).to_string();
-    }
-    if lower.is_empty() {
-        return "Ctrl+Shift+K".to_string();
     }
     lower
         .split('+')
@@ -45,9 +45,20 @@ pub fn hotkey_label(chord: &str) -> String {
             "ctrl" => "Ctrl".to_string(),
             "shift" => "Shift".to_string(),
             "alt" => "Alt".to_string(),
+            "win" | "super" => "Win".to_string(),
             "space" => "Space".to_string(),
             "tab" => "Tab".to_string(),
             "enter" => "Enter".to_string(),
+            "backspace" => "Backspace".to_string(),
+            "delete" => "Del".to_string(),
+            "pageup" => "PgUp".to_string(),
+            "pagedown" => "PgDn".to_string(),
+            "left" => "Left".to_string(),
+            "right" => "Right".to_string(),
+            "up" => "Up".to_string(),
+            "down" => "Down".to_string(),
+            "," => ",".to_string(),
+            "." => ".".to_string(),
             other => {
                 let mut ch = other.chars();
                 match ch.next() {
@@ -60,6 +71,7 @@ pub fn hotkey_label(chord: &str) -> String {
         .join("+")
 }
 
+#[allow(dead_code)]
 pub fn hotkey_chord(label: &str) -> String {
     if let Some((c, _)) = HOTKEY_PRESETS.iter().find(|(_, l)| *l == label) {
         return (*c).to_string();
@@ -266,37 +278,368 @@ impl FavouritesDisplay {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum DockMode {
+pub enum TabBarPosition {
     #[default]
-    Off,
+    Top,
+    Bottom,
+}
+
+impl TabBarPosition {
+    pub const ALL: [Self; 2] = [Self::Top, Self::Bottom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Bottom => "Bottom",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "Bottom" => Self::Bottom,
+            _ => Self::Top,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarPosition {
+    #[default]
     Left,
     Right,
 }
 
+impl SidebarPosition {
+    pub const ALL: [Self; 2] = [Self::Left, Self::Right];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "Right" => Self::Right,
+            _ => Self::Left,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DockMode {
+    #[default]
+    Off,
+    Top,
+    Left,
+    Bottom,
+    Right,
+}
+
 impl DockMode {
+    #[allow(dead_code)]
+    pub const EDGES: [Self; 4] = [Self::Top, Self::Left, Self::Bottom, Self::Right];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
+            Self::Top => "Top",
             Self::Left => "Left",
+            Self::Bottom => "Bottom",
             Self::Right => "Right",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "Top" => Self::Top,
+            "Left" => Self::Left,
+            "Bottom" => Self::Bottom,
+            "Right" => Self::Right,
+            _ => Self::Off,
         }
     }
 
     pub fn menu_label(self) -> &'static str {
         match self {
             Self::Off => "Dock: Off",
+            Self::Top => "Dock: Top",
             Self::Left => "Dock: Left",
+            Self::Bottom => "Dock: Bottom",
             Self::Right => "Dock: Right",
         }
+    }
+
+    pub fn is_horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
     }
 
     pub fn next_cycle(self) -> Self {
         match self {
             Self::Off => Self::Right,
             Self::Right => Self::Left,
-            Self::Left => Self::Off,
+            Self::Left => Self::Top,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Off,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetApp {
+    pub id: String,
+    pub name: String,
+    pub exe: String,
+    pub enabled: bool,
+    #[serde(default = "default_target_min_w")]
+    pub min_width: u32,
+    #[serde(default = "default_target_min_h")]
+    pub min_height: u32,
+    #[serde(default)]
+    pub ignore_titles: Vec<String>,
+}
+
+fn default_target_min_w() -> u32 {
+    600
+}
+
+fn default_target_min_h() -> u32 {
+    400
+}
+
+impl TargetApp {
+    pub fn matches_exe(&self, exe_lower: &str) -> bool {
+        let pat = self.exe.trim().to_lowercase();
+        if pat.is_empty() {
+            return false;
+        }
+        let stem = pat.strip_suffix(".exe").unwrap_or(&pat);
+        exe_lower == pat || exe_lower == stem || (!stem.is_empty() && exe_lower.contains(stem))
+    }
+}
+
+pub fn default_target_apps() -> Vec<TargetApp> {
+    vec![
+        TargetApp {
+            id: "premiere-pro".into(),
+            name: "Premiere Pro".into(),
+            exe: "Adobe Premiere Pro.exe".into(),
+            enabled: true,
+            min_width: 800,
+            min_height: 500,
+            ignore_titles: Vec::new(),
+        },
+        TargetApp {
+            id: "after-effects".into(),
+            name: "After Effects".into(),
+            exe: "AfterFX.exe".into(),
+            enabled: true,
+            min_width: 800,
+            min_height: 500,
+            ignore_titles: Vec::new(),
+        },
+        TargetApp {
+            id: "davinci-resolve".into(),
+            name: "DaVinci Resolve".into(),
+            exe: "Resolve.exe".into(),
+            enabled: true,
+            min_width: 800,
+            min_height: 500,
+            ignore_titles: vec!["project manager".into()],
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutGroup {
+    Global,
+    Window,
+    Views,
+}
+
+impl ShortcutGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Global => "Global shortcuts",
+            Self::Window => "Window & Navigation",
+            Self::Views => "Views & Tools",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutAction {
+    ToggleWindow,
+    ToggleDock,
+    ToggleCollapse,
+    CycleDockEdge,
+    CommandPalette,
+    ToggleSidebar,
+    TogglePin,
+    OpenSettings,
+    NewNote,
+    OpenDownloads,
+    GoHome,
+    GoMedia,
+    GoNotes,
+    GoBrowser,
+    GoFonts,
+    GoRemoveBg,
+    GoConvert,
+    GoSfx,
+    GoMusic,
+    GoVideo,
+}
+
+impl ShortcutAction {
+    pub const ALL: [Self; 20] = [
+        Self::ToggleWindow,
+        Self::ToggleDock,
+        Self::ToggleCollapse,
+        Self::CycleDockEdge,
+        Self::CommandPalette,
+        Self::ToggleSidebar,
+        Self::TogglePin,
+        Self::OpenSettings,
+        Self::NewNote,
+        Self::OpenDownloads,
+        Self::GoHome,
+        Self::GoMedia,
+        Self::GoNotes,
+        Self::GoBrowser,
+        Self::GoFonts,
+        Self::GoRemoveBg,
+        Self::GoConvert,
+        Self::GoSfx,
+        Self::GoMusic,
+        Self::GoVideo,
+    ];
+
+    pub const GLOBAL: [Self; 4] = [
+        Self::ToggleWindow,
+        Self::ToggleDock,
+        Self::ToggleCollapse,
+        Self::CycleDockEdge,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ToggleWindow => "toggle_window",
+            Self::ToggleDock => "toggle_dock",
+            Self::ToggleCollapse => "toggle_collapse",
+            Self::CycleDockEdge => "cycle_dock_edge",
+            Self::CommandPalette => "command_palette",
+            Self::ToggleSidebar => "toggle_sidebar",
+            Self::TogglePin => "toggle_pin",
+            Self::OpenSettings => "open_settings",
+            Self::NewNote => "new_note",
+            Self::OpenDownloads => "open_downloads",
+            Self::GoHome => "go_home",
+            Self::GoMedia => "go_media",
+            Self::GoNotes => "go_notes",
+            Self::GoBrowser => "go_browser",
+            Self::GoFonts => "go_fonts",
+            Self::GoRemoveBg => "go_removebg",
+            Self::GoConvert => "go_convert",
+            Self::GoSfx => "go_sfx",
+            Self::GoMusic => "go_music",
+            Self::GoVideo => "go_video",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ToggleWindow => "Show or hide window",
+            Self::ToggleDock => "Toggle docking",
+            Self::ToggleCollapse => "Expand or collapse dock",
+            Self::CycleDockEdge => "Cycle dock position",
+            Self::CommandPalette => "Open command palette",
+            Self::ToggleSidebar => "Toggle sidebar",
+            Self::TogglePin => "Toggle always on top",
+            Self::OpenSettings => "Open Settings",
+            Self::NewNote => "Create new note",
+            Self::OpenDownloads => "Open Downloads folder",
+            Self::GoHome => "Go to Home",
+            Self::GoMedia => "Go to Media",
+            Self::GoNotes => "Go to Notes",
+            Self::GoBrowser => "Go to Browser",
+            Self::GoFonts => "Go to Fonts",
+            Self::GoRemoveBg => "Go to Remove BG",
+            Self::GoConvert => "Go to Video Converter",
+            Self::GoSfx => "Go to SFX",
+            Self::GoMusic => "Go to Music",
+            Self::GoVideo => "Go to Video",
+        }
+    }
+
+    pub fn group(self) -> ShortcutGroup {
+        match self {
+            Self::ToggleWindow
+            | Self::ToggleDock
+            | Self::ToggleCollapse
+            | Self::CycleDockEdge => ShortcutGroup::Global,
+            Self::CommandPalette
+            | Self::ToggleSidebar
+            | Self::TogglePin
+            | Self::OpenSettings
+            | Self::NewNote
+            | Self::OpenDownloads => ShortcutGroup::Window,
+            Self::GoHome
+            | Self::GoMedia
+            | Self::GoNotes
+            | Self::GoBrowser
+            | Self::GoFonts
+            | Self::GoRemoveBg
+            | Self::GoConvert
+            | Self::GoSfx
+            | Self::GoMusic
+            | Self::GoVideo => ShortcutGroup::Views,
+        }
+    }
+
+    pub fn is_global(self) -> bool {
+        self.group() == ShortcutGroup::Global
+    }
+
+    pub fn default_chord(self) -> &'static str {
+        match self {
+            Self::ToggleWindow => "ctrl+shift+k",
+            Self::ToggleDock => "ctrl+shift+d",
+            Self::ToggleCollapse => "ctrl+alt+d",
+            Self::CycleDockEdge => "",
+            Self::CommandPalette => "ctrl+k",
+            Self::ToggleSidebar => "ctrl+b",
+            Self::TogglePin => "ctrl+shift+p",
+            Self::OpenSettings => "ctrl+,",
+            Self::NewNote => "ctrl+n",
+            Self::OpenDownloads => "",
+            Self::GoHome => "ctrl+1",
+            Self::GoMedia => "ctrl+2",
+            Self::GoNotes => "ctrl+3",
+            Self::GoBrowser => "ctrl+4",
+            Self::GoFonts => "",
+            Self::GoRemoveBg => "",
+            Self::GoConvert => "",
+            Self::GoSfx => "",
+            Self::GoMusic => "",
+            Self::GoVideo => "",
+        }
+    }
+}
+
+pub fn default_shortcuts() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for action in ShortcutAction::ALL {
+        let def = action.default_chord();
+        if !def.is_empty() {
+            map.insert(action.id().to_string(), def.to_string());
+        }
+    }
+    map
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -432,61 +775,374 @@ pub fn parse_browser_zoom(label: &str) -> f32 {
         .unwrap_or(1.0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum YtBrowserCategory {
+    Off,
+    FirstParty,
+    FirefoxFork,
+    ChromiumFork,
+    CookiesFile,
+    CustomFolder,
+}
+
+impl YtBrowserCategory {
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::FirstParty,
+        Self::FirefoxFork,
+        Self::ChromiumFork,
+        Self::CookiesFile,
+        Self::CustomFolder,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::FirstParty => "First-party",
+            Self::FirefoxFork => "Firefox forks",
+            Self::ChromiumFork => "Chromium forks",
+            Self::CookiesFile => "cookies.txt",
+            Self::CustomFolder => "Custom folder",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn from_label(label: &str) -> Self {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|c| c.label() == label)
+            .unwrap_or(Self::Off)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum YtCookiesBrowser {
     #[default]
     None,
+    // First-party browsers (5)
     Chrome,
-    Edge,
     Firefox,
     Brave,
+    Edge,
     Opera,
-    Vivaldi,
-    Chromium,
+    // Firefox forks (9)
     Waterfox,
+    LibreWolf,
+    Floorp,
+    Zen,
+    Mullvad,
+    Tor,
+    PaleMoon,
+    Basilisk,
+    Mercury,
+    // Chromium forks (12)
+    Vivaldi,
+    OperaGx,
+    Arc,
+    Dia,
+    Comet,
+    Cromite,
     Thorium,
+    UngoogledChromium,
+    Supermium,
     Helium,
+    Chromium,
+    Yandex,
+    // Custom options
+    CookiesFile,
+    CustomProfile,
 }
 
 impl YtCookiesBrowser {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 29] = [
         Self::None,
         Self::Chrome,
-        Self::Edge,
         Self::Firefox,
         Self::Brave,
+        Self::Edge,
         Self::Opera,
-        Self::Vivaldi,
-        Self::Chromium,
         Self::Waterfox,
+        Self::LibreWolf,
+        Self::Floorp,
+        Self::Zen,
+        Self::Mullvad,
+        Self::Tor,
+        Self::PaleMoon,
+        Self::Basilisk,
+        Self::Mercury,
+        Self::Vivaldi,
+        Self::OperaGx,
+        Self::Arc,
+        Self::Dia,
+        Self::Comet,
+        Self::Cromite,
         Self::Thorium,
+        Self::UngoogledChromium,
+        Self::Supermium,
         Self::Helium,
+        Self::Chromium,
+        Self::Yandex,
+        Self::CookiesFile,
+        Self::CustomProfile,
     ];
+
+    pub const FIRST_PARTY: [Self; 5] = [
+        Self::Chrome,
+        Self::Firefox,
+        Self::Brave,
+        Self::Edge,
+        Self::Opera,
+    ];
+
+    pub const FIREFOX_FORKS: [Self; 9] = [
+        Self::Waterfox,
+        Self::LibreWolf,
+        Self::Floorp,
+        Self::Zen,
+        Self::Mullvad,
+        Self::Tor,
+        Self::PaleMoon,
+        Self::Basilisk,
+        Self::Mercury,
+    ];
+
+    pub const CHROMIUM_FORKS: [Self; 12] = [
+        Self::Vivaldi,
+        Self::OperaGx,
+        Self::Arc,
+        Self::Dia,
+        Self::Comet,
+        Self::Cromite,
+        Self::Thorium,
+        Self::UngoogledChromium,
+        Self::Supermium,
+        Self::Helium,
+        Self::Chromium,
+        Self::Yandex,
+    ];
+
+    pub fn category(self) -> YtBrowserCategory {
+        match self {
+            Self::None => YtBrowserCategory::Off,
+            Self::Chrome | Self::Firefox | Self::Brave | Self::Edge | Self::Opera => {
+                YtBrowserCategory::FirstParty
+            }
+            Self::Waterfox
+            | Self::LibreWolf
+            | Self::Floorp
+            | Self::Zen
+            | Self::Mullvad
+            | Self::Tor
+            | Self::PaleMoon
+            | Self::Basilisk
+            | Self::Mercury => YtBrowserCategory::FirefoxFork,
+            Self::Vivaldi
+            | Self::OperaGx
+            | Self::Arc
+            | Self::Dia
+            | Self::Comet
+            | Self::Cromite
+            | Self::Thorium
+            | Self::UngoogledChromium
+            | Self::Supermium
+            | Self::Helium
+            | Self::Chromium
+            | Self::Yandex => YtBrowserCategory::ChromiumFork,
+            Self::CookiesFile => YtBrowserCategory::CookiesFile,
+            Self::CustomProfile => YtBrowserCategory::CustomFolder,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn in_category(cat: YtBrowserCategory) -> &'static [Self] {
+        match cat {
+            YtBrowserCategory::Off => &[Self::None],
+            YtBrowserCategory::FirstParty => &Self::FIRST_PARTY,
+            YtBrowserCategory::FirefoxFork => &Self::FIREFOX_FORKS,
+            YtBrowserCategory::ChromiumFork => &Self::CHROMIUM_FORKS,
+            YtBrowserCategory::CookiesFile => &[Self::CookiesFile],
+            YtBrowserCategory::CustomFolder => &[Self::CustomProfile],
+        }
+    }
+
+    pub fn is_gecko(self) -> bool {
+        matches!(self, Self::Firefox) || self.category() == YtBrowserCategory::FirefoxFork
+    }
+
+    pub fn is_chromium(self) -> bool {
+        matches!(self, Self::Chrome | Self::Brave | Self::Edge | Self::Opera)
+            || self.category() == YtBrowserCategory::ChromiumFork
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "Off",
             Self::Chrome => "Chrome",
-            Self::Edge => "Edge",
             Self::Firefox => "Firefox",
             Self::Brave => "Brave",
+            Self::Edge => "Edge",
             Self::Opera => "Opera",
-            Self::Vivaldi => "Vivaldi",
-            Self::Chromium => "Chromium",
             Self::Waterfox => "Waterfox",
+            Self::LibreWolf => "LibreWolf",
+            Self::Floorp => "Floorp",
+            Self::Zen => "Zen Browser",
+            Self::Mullvad => "Mullvad Browser",
+            Self::Tor => "Tor Browser",
+            Self::PaleMoon => "Pale Moon",
+            Self::Basilisk => "Basilisk",
+            Self::Mercury => "Mercury",
+            Self::Vivaldi => "Vivaldi",
+            Self::OperaGx => "Opera GX",
+            Self::Arc => "Arc",
+            Self::Dia => "Dia",
+            Self::Comet => "Comet",
+            Self::Cromite => "Cromite",
             Self::Thorium => "Thorium",
+            Self::UngoogledChromium => "Ungoogled Chromium",
+            Self::Supermium => "Supermium",
             Self::Helium => "Helium",
+            Self::Chromium => "Chromium",
+            Self::Yandex => "Yandex",
+            Self::CookiesFile => "Custom cookies.txt",
+            Self::CustomProfile => "Custom profile folder",
         }
     }
 
+    #[allow(dead_code)]
     pub fn from_label(label: &str) -> Self {
+        let clean = label.trim().trim_end_matches(" (installed)").trim();
         Self::ALL
             .iter()
             .copied()
-            .find(|b| b.label() == label)
+            .find(|b| b.label() == clean)
             .unwrap_or(Self::None)
     }
+}
+
+pub const YT_AUDIO_QUALITY_PRESETS: &[(&str, &str)] = &[
+    ("best", "Best"),
+    ("320k", "320 kbps"),
+    ("256k", "256 kbps"),
+    ("192k", "192 kbps"),
+    ("128k", "128 kbps"),
+];
+
+pub fn yt_audio_quality_label(val: &str) -> &'static str {
+    YT_AUDIO_QUALITY_PRESETS
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(val))
+        .map(|(_, l)| *l)
+        .unwrap_or("Best")
+}
+
+pub fn parse_yt_audio_quality(label: &str) -> &'static str {
+    YT_AUDIO_QUALITY_PRESETS
+        .iter()
+        .find(|(_, l)| *l == label)
+        .map(|(k, _)| *k)
+        .unwrap_or("best")
+}
+
+pub const YT_FILENAME_PRESETS: &[(&str, &str, &str)] = &[
+    ("title", "Title", "%(title).120s.%(ext)s"),
+    ("artist_title", "Artist - Title", "%(uploader,artist)s - %(title).100s.%(ext)s"),
+    ("channel_title", "Channel - Title", "%(channel,uploader)s - %(title).100s.%(ext)s"),
+    ("title_id", "Title [ID]", "%(title).100s [%(id)s].%(ext)s"),
+    ("artist_title_id", "Artist - Title [ID]", "%(uploader,artist)s - %(title).90s [%(id)s].%(ext)s"),
+    ("date_title", "Date - Title", "%(upload_date>%Y-%m-%d)s - %(title).100s.%(ext)s"),
+    ("date_artist_title", "Date - Artist - Title", "%(upload_date>%Y-%m-%d)s - %(uploader,artist)s - %(title).90s.%(ext)s"),
+    ("title_res", "Title [Quality]", "%(title).100s [%(height)sp].%(ext)s"),
+    ("track_title", "Track # - Title", "%(playlist_index&{:02d} - |)s%(title).100s.%(ext)s"),
+    ("id_only", "Video ID", "%(id)s.%(ext)s"),
+    ("custom", "Custom", "%(title).120s.%(ext)s"),
+];
+
+pub fn yt_filename_preset_label(val: &str) -> &'static str {
+    YT_FILENAME_PRESETS
+        .iter()
+        .find(|(k, _, _)| k.eq_ignore_ascii_case(val))
+        .map(|(_, l, _)| *l)
+        .unwrap_or("Title")
+}
+
+pub fn parse_yt_filename_preset(label: &str) -> &'static str {
+    YT_FILENAME_PRESETS
+        .iter()
+        .find(|(_, l, _)| *l == label)
+        .map(|(k, _, _)| *k)
+        .unwrap_or("title")
+}
+
+pub const YT_SPONSORBLOCK_PRESETS: &[(&str, &str)] = &[
+    ("off", "Off"),
+    ("remove", "Remove sponsors"),
+    ("mark", "Mark as chapters"),
+];
+
+pub fn yt_sponsorblock_label(val: &str) -> &'static str {
+    YT_SPONSORBLOCK_PRESETS
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(val))
+        .map(|(_, l)| *l)
+        .unwrap_or("Off")
+}
+
+pub fn parse_yt_sponsorblock(label: &str) -> &'static str {
+    YT_SPONSORBLOCK_PRESETS
+        .iter()
+        .find(|(_, l)| *l == label)
+        .map(|(k, _)| *k)
+        .unwrap_or("off")
+}
+
+pub const YT_RATE_LIMIT_PRESETS: &[(&str, &str)] = &[
+    ("", "Unlimited"),
+    ("1M", "1 MB/s"),
+    ("5M", "5 MB/s"),
+    ("10M", "10 MB/s"),
+    ("25M", "25 MB/s"),
+];
+
+pub fn yt_rate_limit_label(val: &str) -> &'static str {
+    YT_RATE_LIMIT_PRESETS
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(val.trim()))
+        .map(|(_, l)| *l)
+        .unwrap_or("Unlimited")
+}
+
+pub fn parse_yt_rate_limit(label: &str) -> &'static str {
+    YT_RATE_LIMIT_PRESETS
+        .iter()
+        .find(|(_, l)| *l == label)
+        .map(|(k, _)| *k)
+        .unwrap_or("")
+}
+
+pub const YT_RETRIES_PRESETS: &[(u32, &str)] = &[
+    (3, "3 retries"),
+    (5, "5 retries"),
+    (10, "10 retries"),
+    (20, "20 retries"),
+];
+
+pub fn yt_retries_label(n: u32) -> &'static str {
+    YT_RETRIES_PRESETS
+        .iter()
+        .find(|(k, _)| *k == n)
+        .map(|(_, l)| *l)
+        .unwrap_or("5 retries")
+}
+
+pub fn parse_yt_retries(label: &str) -> u32 {
+    YT_RETRIES_PRESETS
+        .iter()
+        .find(|(_, l)| *l == label)
+        .map(|(k, _)| *k)
+        .unwrap_or(5)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -497,8 +1153,15 @@ pub struct AppConfig {
     pub hide_to_tray: bool,
     pub always_on_top: bool,
     pub dock_mode: DockMode,
+    pub dock_position: DockMode,
+    pub dock_pinned: bool,
+    pub auto_dock_target_apps: bool,
+    pub target_apps: Vec<TargetApp>,
+    pub tab_bar_position: TabBarPosition,
+    pub sidebar_position: SidebarPosition,
     pub auto_collapse: bool,
     pub expanded_width: i32,
+    pub expanded_height: i32,
     pub ui_scale: f32,
     pub show_menu_button: bool,
     pub settings_rail_width: f32,
@@ -512,9 +1175,32 @@ pub struct AppConfig {
     pub browser_home_url: String,
     pub show_bookmarks_bar: bool,
     pub ytdlp_cookies_browser: YtCookiesBrowser,
+    pub ytdlp_cookies_profile: String,
+    pub ytdlp_cookies_file: String,
+    pub ytdlp_cookies_container: String,
     pub ytdlp_default_audio_format: String,
+    pub ytdlp_audio_quality: String,
     pub ytdlp_default_video_quality: String,
     pub ytdlp_default_video_container: String,
+    pub ytdlp_prefer_mp4_compat: bool,
+    pub ytdlp_output_dir: String,
+    pub ytdlp_filename_template: String,
+    pub ytdlp_custom_template: String,
+    pub ytdlp_embed_metadata: bool,
+    pub ytdlp_embed_thumbnail: bool,
+    pub ytdlp_write_subtitles: bool,
+    pub ytdlp_sub_langs: String,
+    pub ytdlp_split_chapters: bool,
+    pub ytdlp_sponsorblock: String,
+    pub ytdlp_no_playlist: bool,
+    pub ytdlp_use_deno_js: bool,
+    pub ytdlp_remote_ejs: bool,
+    pub ytdlp_force_ipv4: bool,
+    pub ytdlp_rate_limit: String,
+    pub ytdlp_retries: u32,
+    pub ytdlp_proxy: String,
+    pub ytdlp_extra_args: String,
+    pub ytdlp_grid_view: bool,
     pub font_default_format: String,
     pub font_include_italic_default: bool,
     pub vc_default_format: String,
@@ -524,6 +1210,7 @@ pub struct AppConfig {
     pub sfx_auto_cache: bool,
     pub auto_check_updates: bool,
     pub global_hotkey: String,
+    pub shortcuts: HashMap<String, String>,
     pub bookmarks: Vec<BrowserBookmark>,
     pub browser_history: Vec<String>,
     pub pinned_tabs: Vec<PinnedTab>,
@@ -549,8 +1236,15 @@ impl Default for AppConfig {
             hide_to_tray: true,
             always_on_top: true,
             dock_mode: DockMode::Off,
+            dock_position: DockMode::Right,
+            dock_pinned: false,
+            auto_dock_target_apps: true,
+            target_apps: default_target_apps(),
+            tab_bar_position: TabBarPosition::Top,
+            sidebar_position: SidebarPosition::Left,
             auto_collapse: true,
             expanded_width: crate::platform::docking::DEFAULT_EXPANDED_WIDTH,
+            expanded_height: crate::platform::docking::DEFAULT_EXPANDED_HEIGHT,
             ui_scale: 1.25,
             show_menu_button: false,
             settings_rail_width: 132.0,
@@ -564,18 +1258,42 @@ impl Default for AppConfig {
             browser_home_url: "https://www.google.com/imghp".into(),
             show_bookmarks_bar: true,
             ytdlp_cookies_browser: YtCookiesBrowser::None,
+            ytdlp_cookies_profile: String::new(),
+            ytdlp_cookies_file: String::new(),
+            ytdlp_cookies_container: String::new(),
             ytdlp_default_audio_format: "mp3".into(),
+            ytdlp_audio_quality: "best".into(),
             ytdlp_default_video_quality: "best".into(),
             ytdlp_default_video_container: "mp4".into(),
+            ytdlp_prefer_mp4_compat: true,
+            ytdlp_output_dir: String::new(),
+            ytdlp_filename_template: "title".into(),
+            ytdlp_custom_template: "%(title).120s.%(ext)s".into(),
+            ytdlp_embed_metadata: true,
+            ytdlp_embed_thumbnail: true,
+            ytdlp_write_subtitles: false,
+            ytdlp_sub_langs: "en".into(),
+            ytdlp_split_chapters: false,
+            ytdlp_sponsorblock: "off".into(),
+            ytdlp_no_playlist: true,
+            ytdlp_use_deno_js: true,
+            ytdlp_remote_ejs: false,
+            ytdlp_force_ipv4: false,
+            ytdlp_rate_limit: String::new(),
+            ytdlp_retries: 5,
+            ytdlp_proxy: String::new(),
+            ytdlp_extra_args: String::new(),
+            ytdlp_grid_view: false,
             font_default_format: "ttf".into(),
             font_include_italic_default: false,
             vc_default_format: "mp4".into(),
             vc_default_codec: "h264".into(),
             vc_default_resolution: "source".into(),
             rmbg_default_engine: "auto".into(),
-            sfx_auto_cache: false,
+            sfx_auto_cache: true,
             auto_check_updates: true,
             global_hotkey: "ctrl+shift+k".into(),
+            shortcuts: default_shortcuts(),
             bookmarks: default_bookmarks(),
             browser_history: Vec::new(),
             pinned_tabs: PinnedTab::DEFAULT_PINNED.to_vec(),
@@ -592,6 +1310,50 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn preferred_dock_mode(&self) -> DockMode {
+        if self.dock_position != DockMode::Off {
+            self.dock_position
+        } else if self.dock_mode != DockMode::Off {
+            self.dock_mode
+        } else {
+            DockMode::Right
+        }
+    }
+
+    pub fn shortcut_for(&self, action: ShortcutAction) -> String {
+        if let Some(val) = self.shortcuts.get(action.id()) {
+            return val.trim().to_lowercase();
+        }
+        if action == ShortcutAction::ToggleWindow && !self.global_hotkey.trim().is_empty() {
+            return self.global_hotkey.trim().to_lowercase();
+        }
+        action.default_chord().to_string()
+    }
+
+    pub fn set_shortcut(&mut self, action: ShortcutAction, chord: &str) {
+        let normalized = chord.trim().to_lowercase();
+        self.shortcuts.insert(action.id().to_string(), normalized.clone());
+        if action == ShortcutAction::ToggleWindow {
+            self.global_hotkey = normalized;
+        }
+    }
+
+    pub fn reset_shortcuts(&mut self) {
+        self.shortcuts = default_shortcuts();
+        self.global_hotkey = ShortcutAction::ToggleWindow.default_chord().to_string();
+    }
+
+    pub fn global_shortcuts_map(&self) -> HashMap<ShortcutAction, String> {
+        let mut map = HashMap::new();
+        for action in ShortcutAction::GLOBAL {
+            let chord = self.shortcut_for(action);
+            if !chord.is_empty() {
+                map.insert(action, chord);
+            }
+        }
+        map
+    }
+
     pub fn is_tab_pinned(&self, tab: PinnedTab) -> bool {
         self.pinned_tabs.contains(&tab)
     }

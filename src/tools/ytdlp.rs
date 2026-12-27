@@ -1,5 +1,6 @@
 use crate::cache;
-use crate::config::YtCookiesBrowser;
+use crate::config::{self, AppConfig, YtCookiesBrowser};
+use crate::tools::ytdlp_browsers;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -102,6 +103,55 @@ pub struct YtHistoryRecord {
     pub duration_secs: Option<f64>,
     #[serde(default)]
     pub downloaded_at: u64,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub audio_format: Option<String>,
+    #[serde(default)]
+    pub video_quality: Option<String>,
+    #[serde(default)]
+    pub video_container: Option<String>,
+    #[serde(default)]
+    pub log_tail: Vec<String>,
+    #[serde(default)]
+    pub probe: Option<YtMediaProbe>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtMediaProbe {
+    #[serde(default)]
+    pub container: Option<String>,
+    #[serde(default)]
+    pub overall_bitrate_bps: Option<u64>,
+    #[serde(default)]
+    pub video_codec: Option<String>,
+    #[serde(default)]
+    pub video_profile: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub pix_fmt: Option<String>,
+    #[serde(default)]
+    pub video_bitrate_bps: Option<u64>,
+    #[serde(default)]
+    pub audio_codec: Option<String>,
+    #[serde(default)]
+    pub audio_profile: Option<String>,
+    #[serde(default)]
+    pub sample_rate_hz: Option<u32>,
+    #[serde(default)]
+    pub channels: Option<u16>,
+    #[serde(default)]
+    pub bits_per_sample: Option<u16>,
+    #[serde(default)]
+    pub audio_bitrate_bps: Option<u64>,
 }
 
 pub fn history_path(override_root: Option<&str>) -> PathBuf {
@@ -137,6 +187,13 @@ pub fn load_history(override_root: Option<&str>) -> Vec<YtFinishedItem> {
                 byte_size: r.byte_size,
                 duration_secs: r.duration_secs,
                 cover_bytes,
+                failed: r.failed,
+                error: r.error,
+                audio_format: r.audio_format.as_deref().and_then(YtAudioFormat::from_cli),
+                video_quality: r.video_quality.as_deref().and_then(YtVideoQuality::from_label_loose),
+                video_container: r.video_container.as_deref().and_then(YtVideoContainer::from_cli),
+                log_tail: r.log_tail,
+                probe: r.probe,
             }
         })
         .collect();
@@ -207,6 +264,13 @@ pub fn load_history(override_root: Option<&str>) -> Vec<YtFinishedItem> {
                     byte_size,
                     duration_secs,
                     cover_bytes,
+                    failed: false,
+                    error: None,
+                    audio_format: None,
+                    video_quality: None,
+                    video_container: None,
+                    log_tail: Vec::new(),
+                    probe: None,
                 },
             ));
         }
@@ -239,6 +303,13 @@ pub fn save_history(items: &[(YtFinishedItem, Option<rune::Image>)], override_ro
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
+            failed: it.failed,
+            error: it.error.clone(),
+            audio_format: it.audio_format.map(|f| f.cli().to_string()),
+            video_quality: it.video_quality.map(|q| q.label().to_lowercase()),
+            video_container: it.video_container.map(|c| c.cli().to_string()),
+            log_tail: it.log_tail.clone(),
+            probe: it.probe.clone(),
         })
         .collect();
     let path = history_path(override_root);
@@ -304,35 +375,72 @@ impl YtAudioFormat {
     pub fn supports_embedded_cover(self) -> bool {
         !matches!(self, Self::Wav)
     }
+
+    pub fn from_cli(s: &str) -> Option<Self> {
+        let low = s.trim().to_ascii_lowercase();
+        Self::ALL.iter().copied().find(|f| f.cli() == low)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum YtVideoQuality {
     #[default]
     Best,
+    Q2160,
+    Q1440,
     Q1080,
     Q720,
     Q480,
 }
 
 impl YtVideoQuality {
-    pub const ALL: [Self; 4] = [Self::Best, Self::Q1080, Self::Q720, Self::Q480];
+    pub const ALL: [Self; 6] = [
+        Self::Best,
+        Self::Q2160,
+        Self::Q1440,
+        Self::Q1080,
+        Self::Q720,
+        Self::Q480,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Best => "Best",
+            Self::Q2160 => "4K",
+            Self::Q1440 => "1440p",
             Self::Q1080 => "1080p",
             Self::Q720 => "720p",
             Self::Q480 => "480p",
         }
     }
 
-    pub fn format_expr(self) -> &'static str {
-        match self {
-            Self::Best => "bv*+ba/b",
-            Self::Q1080 => "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
-            Self::Q720 => "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
-            Self::Q480 => "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
+    pub fn from_label_loose(s: &str) -> Option<Self> {
+        let low = s.trim().to_ascii_lowercase();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|q| q.label().to_ascii_lowercase() == low)
+    }
+
+    pub fn format_expr(self, prefer_mp4_compat: bool) -> &'static str {
+        if prefer_mp4_compat {
+            match self {
+                Self::Best => "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/bv*+ba/b",
+                Self::Q2160 => "bv*[vcodec^=avc1][height<=2160]+ba[acodec^=mp4a]/bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b",
+                Self::Q1440 => "bv*[vcodec^=avc1][height<=1440]+ba[acodec^=mp4a]/bv*[height<=1440]+ba/b[height<=1440]/bv*+ba/b",
+                Self::Q1080 => "bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+                Self::Q720 => "bv*[vcodec^=avc1][height<=720]+ba[acodec^=mp4a]/bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
+                Self::Q480 => "bv*[vcodec^=avc1][height<=480]+ba[acodec^=mp4a]/bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
+            }
+        } else {
+            match self {
+                Self::Best => "bv*+ba/b",
+                Self::Q2160 => "bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b",
+                Self::Q1440 => "bv*[height<=1440]+ba/b[height<=1440]/bv*+ba/b",
+                Self::Q1080 => "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+                Self::Q720 => "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
+                Self::Q480 => "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
+            }
         }
     }
 }
@@ -363,129 +471,238 @@ impl YtVideoContainer {
             Self::Webm => "webm",
         }
     }
+
+    pub fn from_cli(s: &str) -> Option<Self> {
+        let low = s.trim().to_ascii_lowercase();
+        Self::ALL.iter().copied().find(|c| c.cli() == low)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct YtOptions {
     pub mode: YtMode,
     pub audio_format: YtAudioFormat,
+    pub audio_quality: String,
     pub video_quality: YtVideoQuality,
     pub video_container: YtVideoContainer,
+    pub prefer_mp4_compat: bool,
     pub cookies_browser: YtCookiesBrowser,
+    pub cookies_profile: String,
+    pub cookies_file: String,
+    pub cookies_container: String,
+    pub filename_template: String,
+    pub embed_metadata: bool,
+    pub embed_thumbnail: bool,
+    pub write_subtitles: bool,
+    pub sub_langs: String,
+    pub split_chapters: bool,
+    pub sponsorblock: String,
+    pub no_playlist: bool,
+    pub use_deno_js: bool,
+    pub remote_ejs: bool,
+    pub force_ipv4: bool,
+    pub rate_limit: String,
+    pub retries: u32,
+    pub proxy: String,
+    pub extra_args: String,
 }
 
-/// Resolves a `YtCookiesBrowser` setting into a yt-dlp `--cookies-from-browser` value.
-pub fn resolve_cookies_arg(browser: YtCookiesBrowser) -> Result<Option<String>, String> {
-    match browser {
-        YtCookiesBrowser::None => Ok(None),
-        YtCookiesBrowser::Chrome => Ok(Some("chrome".into())),
-        YtCookiesBrowser::Edge => Ok(Some("edge".into())),
-        YtCookiesBrowser::Firefox => Ok(Some("firefox".into())),
-        YtCookiesBrowser::Brave => Ok(Some("brave".into())),
-        YtCookiesBrowser::Opera => Ok(Some("opera".into())),
-        YtCookiesBrowser::Vivaldi => Ok(Some("vivaldi".into())),
-        YtCookiesBrowser::Chromium => Ok(Some("chromium".into())),
-        YtCookiesBrowser::Waterfox => {
-            if let Some(profile) = find_gecko_profile("Waterfox") {
-                Ok(Some(format!("firefox:{}", profile.display())))
-            } else {
-                Err("Waterfox profile not found — open Waterfox once or pick another browser in Settings".into())
-            }
-        }
-        YtCookiesBrowser::Thorium => {
-            if let Some(dir) = find_chromium_user_data(&[r"Thorium\User Data"]) {
-                Ok(Some(format!("chromium:{}", dir.display())))
-            } else {
-                Err("Thorium profile not found — install Thorium or pick another browser in Settings".into())
-            }
-        }
-        YtCookiesBrowser::Helium => {
-            if let Some(dir) =
-                find_chromium_user_data(&[r"imput\Helium\User Data", r"Helium\User Data"])
-            {
-                Ok(Some(format!("chromium:{}", dir.display())))
-            } else {
-                Err("Helium profile not found — install Helium or pick another browser in Settings".into())
-            }
+impl YtOptions {
+    pub fn from_config(
+        cfg: &AppConfig,
+        mode: YtMode,
+        audio_format: YtAudioFormat,
+        video_quality: YtVideoQuality,
+        video_container: YtVideoContainer,
+    ) -> Self {
+        let filename_template = if cfg.ytdlp_filename_template == "custom"
+            && !cfg.ytdlp_custom_template.trim().is_empty()
+        {
+            cfg.ytdlp_custom_template.trim().to_string()
+        } else {
+            config::YT_FILENAME_PRESETS
+                .iter()
+                .find(|(k, _, _)| *k == cfg.ytdlp_filename_template)
+                .map(|(_, _, tpl)| (*tpl).to_string())
+                .unwrap_or_else(|| "%(title).120s.%(ext)s".into())
+        };
+        Self {
+            mode,
+            audio_format,
+            audio_quality: cfg.ytdlp_audio_quality.clone(),
+            video_quality,
+            video_container,
+            prefer_mp4_compat: cfg.ytdlp_prefer_mp4_compat,
+            cookies_browser: cfg.ytdlp_cookies_browser,
+            cookies_profile: cfg.ytdlp_cookies_profile.clone(),
+            cookies_file: cfg.ytdlp_cookies_file.clone(),
+            cookies_container: cfg.ytdlp_cookies_container.clone(),
+            filename_template,
+            embed_metadata: cfg.ytdlp_embed_metadata,
+            embed_thumbnail: cfg.ytdlp_embed_thumbnail,
+            write_subtitles: cfg.ytdlp_write_subtitles,
+            sub_langs: cfg.ytdlp_sub_langs.clone(),
+            split_chapters: cfg.ytdlp_split_chapters,
+            sponsorblock: cfg.ytdlp_sponsorblock.clone(),
+            no_playlist: cfg.ytdlp_no_playlist,
+            use_deno_js: cfg.ytdlp_use_deno_js,
+            remote_ejs: cfg.ytdlp_remote_ejs,
+            force_ipv4: cfg.ytdlp_force_ipv4,
+            rate_limit: cfg.ytdlp_rate_limit.clone(),
+            retries: cfg.ytdlp_retries,
+            proxy: cfg.ytdlp_proxy.clone(),
+            extra_args: cfg.ytdlp_extra_args.clone(),
         }
     }
 }
 
-fn find_gecko_profile(app_dir_name: &str) -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
-    let root = appdata.join(app_dir_name);
-    let profiles_dir = root.join("Profiles");
-    if !profiles_dir.is_dir() {
-        return root.join("cookies.sqlite").is_file().then_some(root);
-    }
-    let mut best: Option<(bool, std::time::SystemTime, PathBuf)> = None;
-    if let Ok(rd) = std::fs::read_dir(&profiles_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let db = p.join("cookies.sqlite");
-            if !p.is_dir() || !db.is_file() {
-                continue;
+/// Safe quote-aware argument splitter for user extra yt-dlp arguments (no shell invoked).
+pub fn parse_extra_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+
+    for ch in input.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => {
+                quote = None;
             }
-            let is_default_release = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.to_ascii_lowercase().contains("default-release"))
-                .unwrap_or(false);
-            let mtime = std::fs::metadata(&db)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            let better = match &best {
-                None => true,
-                Some((prev_def, prev_t, _)) => {
-                    (is_default_release && !*prev_def)
-                        || (is_default_release == *prev_def && mtime > *prev_t)
+            (Some(_), c) => {
+                cur.push(c);
+            }
+            (None, '"' | '\'') => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if in_token {
+                    args.push(std::mem::take(&mut cur));
+                    in_token = false;
                 }
-            };
-            if better {
-                best = Some((is_default_release, mtime, p));
+            }
+            (None, c) => {
+                cur.push(c);
+                in_token = true;
             }
         }
     }
-    best.map(|(_, _, p)| p)
+    if in_token {
+        args.push(cur);
+    }
+    args
 }
 
-fn find_chromium_user_data(rel_paths: &[&str]) -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-    for rel in rel_paths {
-        let dir = local.join(rel);
-        if dir.is_dir() {
-            return Some(dir);
+pub fn detect_deno() -> Option<String> {
+    let shared = cache::shared_bin_dir().join(if cfg!(windows) { "deno.exe" } else { "deno" });
+    if shared.is_file() {
+        return Some(shared.to_string_lossy().to_string());
+    }
+    let mut c = std::process::Command::new("deno");
+    c.arg("--version").stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c.status().ok().filter(|s| s.success()).map(|_| "deno".into())
+}
+
+/// Resolves a `YtCookiesBrowser` setting into a yt-dlp `--cookies-from-browser` value (for preview/display).
+#[allow(dead_code)]
+pub fn resolve_cookies_arg(browser: YtCookiesBrowser) -> Result<Option<String>, String> {
+    if browser == YtCookiesBrowser::None {
+        return Ok(None);
+    }
+    if browser == YtCookiesBrowser::CookiesFile {
+        return Ok(None);
+    }
+    let profile = ytdlp_browsers::pick_profile(browser, "")?;
+    let native = ytdlp_browsers::ytdlp_native_browser_name(browser).unwrap_or("firefox");
+    Ok(Some(format!("{native}:{}", profile.profile_dir.display())))
+}
+
+/// Generates a concise, readable command preview string for `Settings → yt-dlp`.
+pub fn build_preview_command(cfg: &AppConfig, mode: YtMode) -> String {
+    let afmt = YtAudioFormat::from_cli(&cfg.ytdlp_default_audio_format).unwrap_or_default();
+    let vq = YtVideoQuality::from_label_loose(&cfg.ytdlp_default_video_quality).unwrap_or_default();
+    let vc = YtVideoContainer::from_cli(&cfg.ytdlp_default_video_container).unwrap_or_default();
+    let opts = YtOptions::from_config(cfg, mode, afmt, vq, vc);
+    let out_dir = ytdlp_output_dir_with_override(mode, cfg.override_root_opt(), Some(cfg.ytdlp_output_dir.as_str()));
+    let cookie_args: Vec<String> = match cfg.ytdlp_cookies_browser {
+        YtCookiesBrowser::None => Vec::new(),
+        YtCookiesBrowser::CookiesFile => {
+            if cfg.ytdlp_cookies_file.trim().is_empty() {
+                vec!["--cookies".into(), "<cookies.txt>".into()]
+            } else {
+                vec!["--cookies".into(), cfg.ytdlp_cookies_file.trim().into()]
+            }
+        }
+        b => vec!["--cookies".into(), format!("<temp export from {}>", b.label())],
+    };
+    let mut parts = vec!["yt-dlp".to_string()];
+    parts.extend(cookie_args);
+    let raw_args = build_ytdlp_args("https://...", &opts, &out_dir, None, &[], detect_deno().as_deref());
+    // Skip verbose internal progress/print templates in the human-friendly preview.
+    let mut i = 0;
+    while i < raw_args.len() {
+        let a = &raw_args[i];
+        if matches!(
+            a.as_str(),
+            "--no-color" | "--newline" | "--no-quiet" | "--progress" | "--windows-filenames" | "--encoding"
+        ) {
+            if a == "--encoding" {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(a.as_str(), "--progress-template" | "--print") {
+            i += 2;
+            continue;
+        }
+        if a.contains(' ') {
+            parts.push(format!("\"{a}\""));
+        } else {
+            parts.push(a.clone());
+        }
+        i += 1;
+    }
+    parts.join(" ")
+}
+
+/// Strips verbose `See https://github.com/yt-dlp/...` wiki hints from bot-check messages.
+fn strip_ytdlp_wiki_noise(s: &str) -> String {
+    let mut out = s.to_string();
+    for marker in [
+        " See  https://github.com/yt-dlp/",
+        " See https://github.com/yt-dlp/",
+        " Also see  https://github.com/yt-dlp/",
+        " Also see https://github.com/yt-dlp/",
+    ] {
+        if let Some(idx) = out.find(marker) {
+            out.truncate(idx);
         }
     }
-    None
+    out.trim().trim_end_matches('.').trim().to_string()
 }
 
-/// Lossless byte-to-String decoder for yt-dlp stdout/stderr.
-/// Avoids aborting line readers on Windows-1252 smart quotes (e.g. `0x92` in `you're`).
-pub fn decode_ytdlp_bytes(bytes: &[u8]) -> String {
-    let trimmed = bytes
-        .strip_suffix(b"\n")
-        .unwrap_or(bytes);
-    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
-    if let Ok(s) = std::str::from_utf8(trimmed) {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(trimmed.len());
-    for &b in trimmed {
-        match b {
-            0x00..=0x7f => out.push(b as char),
-            0x91 | 0x92 => out.push('\''),
-            0x93 | 0x94 => out.push('"'),
-            0x96 | 0x97 => out.push('-'),
-            0x85 => out.push_str("..."),
-            0xa0 => out.push(' '),
-            _ => out.push(b as char),
-        }
-    }
-    out
+pub fn is_cookie_or_auth_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("sign in to confirm")
+        || low.contains("not a bot")
+        || low.contains("cookies")
+        || low.contains("age-restricted")
+        || low.contains("confirm your age")
+        || low.contains("app-bound")
+        || low.contains("v20")
+        || low.contains("members-only")
+        || low.contains("private video")
+        || low.contains("failed to decrypt")
 }
 
-/// Turns raw yt-dlp error lines into clear, actionable messages.
+/// Turns raw yt-dlp error lines into clear, concise, actionable messages.
 pub fn format_friendly_ytdlp_error(
     raw: Option<&str>,
     exit_code: Option<i32>,
@@ -494,39 +711,72 @@ pub fn format_friendly_ytdlp_error(
     let base = raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.strip_prefix("ERROR:").or_else(|| s.strip_prefix("error:")).unwrap_or(s).trim().to_string())
+        .map(|s| {
+            s.strip_prefix("ERROR:")
+                .or_else(|| s.strip_prefix("error:"))
+                .unwrap_or(s)
+                .trim()
+                .to_string()
+        })
         .unwrap_or_else(|| match exit_code {
             Some(code) => format!("yt-dlp failed (exit {code})"),
             None => "yt-dlp failed unexpectedly".into(),
         });
 
     let lower = base.to_ascii_lowercase();
-    let short = if base.chars().count() > 260 {
-        let mut s: String = base.chars().take(257).collect();
+    let cleaned = strip_ytdlp_wiki_noise(&base);
+    let short = if cleaned.chars().count() > 200 {
+        let mut s: String = cleaned.chars().take(197).collect();
         s.push('…');
         s
-    } else {
+    } else if cleaned.is_empty() {
         base
+    } else {
+        cleaned
     };
 
-    if (lower.contains("sign in to confirm") || lower.contains("not a bot"))
-        && cookies_browser == YtCookiesBrowser::None
+    if lower.contains("sign in to confirm") || lower.contains("not a bot") {
+        return if cookies_browser == YtCookiesBrowser::None {
+            format!("{short}. Enable browser cookies in Settings → yt-dlp.")
+        } else {
+            format!("{short}. Refresh your {} login, switch to Firefox/Waterfox, or import cookies.txt in Settings → yt-dlp.", cookies_browser.label())
+        };
+    }
+    if lower.contains("app-bound")
+        || lower.contains("v20")
+        || lower.contains("failed to decrypt")
+        || lower.contains("dpapi")
     {
         return format!(
-            "{short} — Enable browser cookies in Settings → Browser → yt-dlp."
+            "{short}. Windows App-Bound Encryption blocks this browser. Use Firefox/Waterfox or cookies.txt in Settings → yt-dlp."
         );
     }
     if lower.contains("could not copy chrome cookie")
-        || lower.contains("permission denied") && lower.contains("cookie")
-        || lower.contains("app-bound")
-        || lower.contains("failed to decrypt")
+        || lower.contains("database is locked")
+        || (lower.contains("permission denied") && lower.contains("cookie"))
     {
         return format!(
-            "{short} — Close that browser first, or switch yt-dlp cookies to Firefox or Waterfox."
+            "{short}. Close that browser first, or switch to Firefox/Waterfox in Settings → yt-dlp."
         );
     }
     if lower.contains("http error 429") || lower.contains("too many requests") {
-        return format!("{short} — Rate limited; try browser cookies in Settings or wait a moment.");
+        return format!(
+            "{short}. Rate limited; enable cookies in Settings → yt-dlp or wait a moment."
+        );
+    }
+    if lower.contains("signature extraction") || lower.contains("n challenge") || lower.contains("ejs") {
+        return format!(
+            "{short}. Update yt-dlp and enable Deno JS runtime in Settings → yt-dlp."
+        );
+    }
+    if lower.contains("ffmpeg") && (lower.contains("not found") || lower.contains("missing")) {
+        return format!("{short}. Install FFmpeg in Settings → Tools.");
+    }
+    if lower.contains("confirm your age") || lower.contains("age-restricted") {
+        return format!("{short}. Sign-in cookies required in Settings → yt-dlp.");
+    }
+    if lower.contains("no space left") {
+        return format!("{short}. Not enough disk space in the output folder.");
     }
     short
 }
@@ -560,6 +810,366 @@ pub struct YtFinishedItem {
     pub byte_size: u64,
     pub duration_secs: Option<f64>,
     pub cover_bytes: Option<Vec<u8>>,
+    pub failed: bool,
+    pub error: Option<String>,
+    pub audio_format: Option<YtAudioFormat>,
+    pub video_quality: Option<YtVideoQuality>,
+    pub video_container: Option<YtVideoContainer>,
+    pub log_tail: Vec<String>,
+    pub probe: Option<YtMediaProbe>,
+}
+
+fn find_ffprobe_bin() -> Option<String> {
+    let exe = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+    let local = cache::shared_bin_dir().join(exe);
+    if local.is_file() {
+        return Some(local.to_string_lossy().to_string());
+    }
+    Some(exe.to_string())
+}
+
+fn parse_ffprobe_rate(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if let Some((num, den)) = t.split_once('/') {
+        let n: f64 = num.trim().parse().ok()?;
+        let d: f64 = den.trim().parse().ok()?;
+        if d > 0.0 && n > 0.0 {
+            return Some(n / d);
+        }
+        return None;
+    }
+    t.parse::<f64>().ok().filter(|&v| v > 0.0)
+}
+
+/// Runs `ffprobe` on a local media file to extract container, video, and audio codec/quality details.
+pub fn probe_media_info(path: &Path) -> Option<YtMediaProbe> {
+    if !path.is_file() {
+        return None;
+    }
+    let ffprobe = find_ffprobe_bin()?;
+    let mut cmd = std::process::Command::new(&ffprobe);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let mut probe = YtMediaProbe::default();
+    if let Some(fmt) = v.get("format") {
+        probe.container = fmt
+            .get("format_long_name")
+            .or_else(|| fmt.get("format_name"))
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        probe.overall_bitrate_bps = fmt
+            .get("bit_rate")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse::<u64>().ok());
+    }
+    if let Some(streams) = v.get("streams").and_then(|s| s.as_array()) {
+        for st in streams {
+            let kind = st.get("codec_type").and_then(|x| x.as_str()).unwrap_or("");
+            let codec = st.get("codec_name").and_then(|x| x.as_str()).unwrap_or("");
+            let attached_pic = st
+                .get("disposition")
+                .and_then(|d| d.get("attached_pic"))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0)
+                == 1;
+            if kind == "video"
+                && !attached_pic
+                && !matches!(codec, "mjpeg" | "png" | "webp" | "bmp")
+                && probe.video_codec.is_none()
+            {
+                probe.video_codec = (!codec.is_empty()).then(|| codec.to_string());
+                probe.video_profile = st
+                    .get("profile")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty() && *s != "unknown")
+                    .map(str::to_string);
+                probe.width = st.get("width").and_then(|x| x.as_u64()).map(|n| n as u32);
+                probe.height = st.get("height").and_then(|x| x.as_u64()).map(|n| n as u32);
+                probe.fps = st
+                    .get("avg_frame_rate")
+                    .and_then(|x| x.as_str())
+                    .and_then(parse_ffprobe_rate)
+                    .or_else(|| {
+                        st.get("r_frame_rate")
+                            .and_then(|x| x.as_str())
+                            .and_then(parse_ffprobe_rate)
+                    });
+                probe.pix_fmt = st
+                    .get("pix_fmt")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string);
+                probe.video_bitrate_bps = st
+                    .get("bit_rate")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.parse::<u64>().ok());
+            } else if kind == "audio" && probe.audio_codec.is_none() {
+                probe.audio_codec = (!codec.is_empty()).then(|| codec.to_string());
+                probe.audio_profile = st
+                    .get("profile")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty() && *s != "unknown")
+                    .map(str::to_string);
+                probe.sample_rate_hz = st
+                    .get("sample_rate")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.parse::<u32>().ok());
+                probe.channels = st.get("channels").and_then(|x| x.as_u64()).map(|n| n as u16);
+                probe.bits_per_sample = st
+                    .get("bits_per_raw_sample")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|&b| b > 0)
+                    .or_else(|| {
+                        st.get("bits_per_sample")
+                            .and_then(|x| x.as_u64())
+                            .map(|n| n as u16)
+                            .filter(|&b| b > 0)
+                    });
+                probe.audio_bitrate_bps = st
+                    .get("bit_rate")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.parse::<u64>().ok());
+            }
+        }
+    }
+    Some(probe)
+}
+
+fn friendly_video_codec(raw: &str, profile: Option<&str>) -> String {
+    let base = match raw.to_ascii_lowercase().as_str() {
+        "h264" | "avc" | "avc1" => "H.264 (AVC)",
+        "hevc" | "h265" | "hvc1" | "hev1" => "H.265 (HEVC)",
+        "vp9" => "VP9",
+        "vp8" => "VP8",
+        "av1" | "av01" => "AV1",
+        "prores" => "Apple ProRes",
+        other => return other.to_ascii_uppercase(),
+    };
+    match profile {
+        Some(p) if !p.eq_ignore_ascii_case(base) => format!("{base} {p}"),
+        _ => base.to_string(),
+    }
+}
+
+fn friendly_audio_codec(raw: &str, profile: Option<&str>) -> String {
+    let low = raw.to_ascii_lowercase();
+    let base = match low.as_str() {
+        "mp3" | "mp3float" => "MP3 (MPEG-1 Audio Layer 3)",
+        "aac" => "AAC (Advanced Audio Coding)",
+        "opus" => "Opus (Xiph.Org)",
+        "flac" => "FLAC (Free Lossless Audio Codec)",
+        "vorbis" => "Vorbis (Xiph.Org)",
+        "alac" => "ALAC (Apple Lossless)",
+        "pcm_s16le" => "PCM 16-bit Signed LE",
+        "pcm_s24le" => "PCM 24-bit Signed LE",
+        "pcm_s32le" => "PCM 32-bit Signed LE",
+        "pcm_f32le" => "PCM 32-bit Float LE",
+        other if other.starts_with("pcm_") => "PCM Uncompressed",
+        other => return other.to_ascii_uppercase(),
+    };
+    match profile {
+        Some(p) if !p.eq_ignore_ascii_case(base) && !low.starts_with("pcm_") => {
+            format!("{base} ({p})")
+        }
+        _ => base.to_string(),
+    }
+}
+
+fn format_bitrate(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        format!("{:.2} Mbps", bps as f64 / 1_000_000.0)
+    } else {
+        format!("{} kbps", (bps + 500) / 1000)
+    }
+}
+
+fn format_channels(ch: u16) -> &'static str {
+    match ch {
+        1 => "Mono",
+        2 => "Stereo",
+        6 => "5.1 Surround",
+        8 => "7.1 Surround",
+        _ => "Multi-channel",
+    }
+}
+
+/// Returns format-specific codec and quality rows for the item details modal across all formats.
+pub fn format_codec_and_quality_rows(item: &YtFinishedItem) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let ext_low = item.ext.trim().to_ascii_lowercase();
+    let probe = item.probe.as_ref();
+
+    if item.is_audio || matches!(ext_low.as_str(), "mp3" | "m4a" | "wav" | "flac" | "opus" | "ogg" | "aac") {
+        let codec_str = if let Some(c) = probe.and_then(|p| p.audio_codec.as_deref()) {
+            friendly_audio_codec(c, probe.and_then(|p| p.audio_profile.as_deref()))
+        } else {
+            match ext_low.as_str() {
+                "mp3" => "MP3 (MPEG-1 Audio Layer 3)".into(),
+                "m4a" | "aac" => "AAC-LC (MPEG-4 Audio)".into(),
+                "wav" => "PCM Uncompressed (RIFF WAVE)".into(),
+                "flac" => "FLAC (Free Lossless Audio Codec)".into(),
+                "opus" => "Opus (Xiph.Org)".into(),
+                "ogg" => "Vorbis / Opus (Ogg)".into(),
+                _ => item.ext.clone(),
+            }
+        };
+        out.push(("Codec", codec_str));
+
+        let mut qual_parts: Vec<String> = Vec::new();
+        let is_lossless = matches!(ext_low.as_str(), "wav" | "flac")
+            || probe
+                .and_then(|p| p.audio_codec.as_deref())
+                .is_some_and(|c| c.eq_ignore_ascii_case("flac") || c.starts_with("pcm_"));
+        if is_lossless {
+            qual_parts.push("Lossless".into());
+        }
+        if let Some(bits) = probe.and_then(|p| p.bits_per_sample) {
+            qual_parts.push(format!("{bits}-bit"));
+        }
+        let br = probe
+            .and_then(|p| p.audio_bitrate_bps.or(p.overall_bitrate_bps))
+            .or_else(|| {
+                match (item.duration_secs, item.byte_size) {
+                    (Some(d), sz) if d > 0.5 && sz > 0 => {
+                        Some(((sz as f64 * 8.0) / d).round() as u64)
+                    }
+                    _ => None,
+                }
+            });
+        if let Some(bps) = br.filter(|&b| b > 0) {
+            qual_parts.push(format_bitrate(bps));
+        } else if !is_lossless {
+            match ext_low.as_str() {
+                "mp3" => qual_parts.push("VBR/CBR Best".into()),
+                "m4a" | "aac" => qual_parts.push("High Quality VBR".into()),
+                "opus" => qual_parts.push("Transparent VBR".into()),
+                _ => {}
+            }
+        }
+        if let Some(sr) = probe.and_then(|p| p.sample_rate_hz) {
+            qual_parts.push(format!("{:.1} kHz", sr as f64 / 1000.0));
+        } else {
+            let default_sr = if ext_low == "opus" { "48.0 kHz" } else { "44.1 / 48 kHz" };
+            qual_parts.push(default_sr.into());
+        }
+        if let Some(ch) = probe.and_then(|p| p.channels) {
+            qual_parts.push(format_channels(ch).into());
+        }
+        if !qual_parts.is_empty() {
+            out.push(("Quality", qual_parts.join(" · ")));
+        }
+    } else {
+        // Video container formats (MP4, MKV, WEBM, MOV, etc.)
+        let mut vid_parts: Vec<String> = Vec::new();
+        if let Some(vc) = probe.and_then(|p| p.video_codec.as_deref()) {
+            vid_parts.push(friendly_video_codec(
+                vc,
+                probe.and_then(|p| p.video_profile.as_deref()),
+            ));
+        } else {
+            let default_vc = match ext_low.as_str() {
+                "webm" => "VP9 / AV1",
+                "mov" => "H.264 / ProRes",
+                "mkv" => "H.264 / VP9 / AV1",
+                _ => "H.264 (AVC) / VP9",
+            };
+            vid_parts.push(default_vc.into());
+        }
+        if let (Some(w), Some(h)) = (
+            probe.and_then(|p| p.width),
+            probe.and_then(|p| p.height),
+        ) {
+            vid_parts.push(format!("{w}x{h}"));
+        } else if let Some(q) = item.video_quality {
+            vid_parts.push(q.label().into());
+        }
+        if let Some(fps) = probe.and_then(|p| p.fps) {
+            if (fps - fps.round()).abs() < 0.05 {
+                vid_parts.push(format!("{} fps", fps.round() as u32));
+            } else {
+                vid_parts.push(format!("{fps:.2} fps"));
+            }
+        }
+        out.push(("Video", vid_parts.join(" · ")));
+
+        let mut aud_parts: Vec<String> = Vec::new();
+        if let Some(ac) = probe.and_then(|p| p.audio_codec.as_deref()) {
+            aud_parts.push(friendly_audio_codec(
+                ac,
+                probe.and_then(|p| p.audio_profile.as_deref()),
+            ));
+        } else {
+            let default_ac = match ext_low.as_str() {
+                "webm" => "Opus (Xiph.Org)",
+                _ => "AAC-LC / Opus",
+            };
+            aud_parts.push(default_ac.into());
+        }
+        if let Some(sr) = probe.and_then(|p| p.sample_rate_hz) {
+            aud_parts.push(format!("{:.1} kHz", sr as f64 / 1000.0));
+        }
+        if let Some(ch) = probe.and_then(|p| p.channels) {
+            aud_parts.push(format_channels(ch).into());
+        }
+        if let Some(abr) = probe.and_then(|p| p.audio_bitrate_bps).filter(|&b| b > 0) {
+            aud_parts.push(format_bitrate(abr));
+        }
+        out.push(("Audio", aud_parts.join(" · ")));
+
+        let mut qual_parts: Vec<String> = Vec::new();
+        if let Some(h) = probe.and_then(|p| p.height) {
+            let tier = match h {
+                2160.. => "4K UHD (2160p)",
+                1440..=2159 => "QHD (1440p)",
+                1080..=1439 => "Full HD (1080p)",
+                720..=1079 => "HD (720p)",
+                480..=719 => "SD (480p)",
+                _ => "Standard",
+            };
+            qual_parts.push(tier.into());
+        } else if let Some(q) = item.video_quality {
+            qual_parts.push(q.label().into());
+        }
+        let vbr = probe
+            .and_then(|p| p.video_bitrate_bps.or(p.overall_bitrate_bps))
+            .or_else(|| match (item.duration_secs, item.byte_size) {
+                (Some(d), sz) if d > 0.5 && sz > 0 => {
+                    Some(((sz as f64 * 8.0) / d).round() as u64)
+                }
+                _ => None,
+            });
+        if let Some(bps) = vbr.filter(|&b| b > 0) {
+            qual_parts.push(format_bitrate(bps));
+        }
+        if let Some(pf) = probe.and_then(|p| p.pix_fmt.as_deref()) {
+            qual_parts.push(pf.into());
+        }
+        if !qual_parts.is_empty() {
+            out.push(("Quality", qual_parts.join(" · ")));
+        }
+    }
+
+    out
 }
 
 pub fn managed_ytdlp_path(_override_root: Option<&str>) -> PathBuf {
@@ -568,11 +1178,45 @@ pub fn managed_ytdlp_path(_override_root: Option<&str>) -> PathBuf {
 }
 
 pub fn ytdlp_output_dir(mode: YtMode, override_root: Option<&str>) -> PathBuf {
+    ytdlp_output_dir_with_override(mode, override_root, None)
+}
+
+pub fn ytdlp_output_dir_with_override(
+    mode: YtMode,
+    override_root: Option<&str>,
+    custom_dir: Option<&str>,
+) -> PathBuf {
+    if let Some(raw) = custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(raw);
+    }
     let base = cache::resolve_downloads_dir(override_root);
     match mode {
         YtMode::Audio => base.join("Audio"),
         YtMode::Video => base.join("Video"),
     }
+}
+
+/// Lossless byte-to-String decoder for yt-dlp stdout/stderr.
+/// Avoids aborting line readers on Windows-1252 smart quotes (e.g. `0x92` in `you're`).
+pub fn decode_ytdlp_bytes(bytes: &[u8]) -> String {
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+    if let Ok(s) = std::str::from_utf8(trimmed) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for &b in trimmed {
+        match b {
+            0x00..=0x7f => out.push(b as char),
+            0x91 | 0x92 => out.push('\''),
+            0x93 | 0x94 => out.push('"'),
+            0x96 | 0x97 => out.push('-'),
+            0x85 => out.push_str("..."),
+            0xa0 => out.push(' '),
+            _ => out.push(b as char),
+        }
+    }
+    out
 }
 
 pub fn detect_ytdlp(override_root: Option<&str>) -> Option<String> {
@@ -695,16 +1339,21 @@ pub fn build_ytdlp_args(
     opts: &YtOptions,
     out_dir: &Path,
     ffmpeg_path: Option<&str>,
-    cookies_spec: Option<&str>,
+    cookie_args: &[String],
+    deno_path: Option<&str>,
 ) -> Vec<String> {
+    let template = if opts.filename_template.trim().is_empty() {
+        "%(title).120s.%(ext)s"
+    } else {
+        opts.filename_template.trim()
+    };
+
     let mut args = vec![
         "--no-color".into(),
         "--newline".into(),
         "--no-quiet".into(),
         "--progress".into(),
         "--windows-filenames".into(),
-        "--no-playlist".into(),
-        "--embed-metadata".into(),
         "--encoding".into(),
         "utf-8".into(),
         "--progress-template".into(),
@@ -716,12 +1365,48 @@ pub fn build_ytdlp_args(
         "-P".into(),
         out_dir.to_string_lossy().to_string(),
         "-o".into(),
-        "%(title).120s.%(ext)s".into(),
+        template.to_string(),
     ];
 
-    if let Some(cs) = cookies_spec.filter(|s| !s.trim().is_empty()) {
-        args.push("--cookies-from-browser".into());
-        args.push(cs.to_string());
+    if opts.no_playlist {
+        args.push("--no-playlist".into());
+    }
+    if opts.embed_metadata {
+        args.push("--embed-metadata".into());
+    }
+    if opts.retries > 0 {
+        let r = opts.retries.clamp(1, 50).to_string();
+        args.push("--retries".into());
+        args.push(r.clone());
+        args.push("--fragment-retries".into());
+        args.push(r);
+    }
+    if opts.force_ipv4 {
+        args.push("-4".into());
+    }
+    let rl = opts.rate_limit.trim();
+    if !rl.is_empty() {
+        args.push("--limit-rate".into());
+        args.push(rl.to_string());
+    }
+    let proxy = opts.proxy.trim();
+    if !proxy.is_empty() {
+        args.push("--proxy".into());
+        args.push(proxy.to_string());
+    }
+    if opts.use_deno_js {
+        if let Some(deno) = deno_path.filter(|s| !s.trim().is_empty()) {
+            args.push("--js-runtimes".into());
+            args.push(format!("deno:{deno}"));
+        }
+    }
+    if opts.remote_ejs {
+        args.push("--remote-components".into());
+        args.push("ejs:github".into());
+    }
+
+    if !cookie_args.is_empty() {
+        args.extend(cookie_args.iter().cloned());
     }
 
     if let Some(ff) = ffmpeg_path {
@@ -732,6 +1417,30 @@ pub fn build_ytdlp_args(
         }
     }
 
+    if opts.write_subtitles {
+        args.push("--write-subs".into());
+        args.push("--write-auto-subs".into());
+        args.push("--convert-subs".into());
+        args.push("srt".into());
+        let langs = opts.sub_langs.trim();
+        args.push("--sub-langs".into());
+        args.push(if langs.is_empty() { "en".into() } else { langs.to_string() });
+    }
+    if opts.split_chapters {
+        args.push("--split-chapters".into());
+    }
+    match opts.sponsorblock.as_str() {
+        "remove" => {
+            args.push("--sponsorblock-remove".into());
+            args.push("sponsor".into());
+        }
+        "mark" => {
+            args.push("--sponsorblock-mark".into());
+            args.push("all".into());
+        }
+        _ => {}
+    }
+
     match opts.mode {
         YtMode::Audio => {
             args.extend([
@@ -739,20 +1448,30 @@ pub fn build_ytdlp_args(
                 "--audio-format".into(),
                 opts.audio_format.cli().into(),
                 "--audio-quality".into(),
-                "0".into(),
+                match opts.audio_quality.trim().to_ascii_lowercase().as_str() {
+                    "320k" | "256k" | "192k" | "128k" => opts.audio_quality.trim().to_ascii_uppercase(),
+                    _ => "0".into(),
+                },
             ]);
-            if opts.audio_format.supports_embedded_cover() {
+            if opts.embed_thumbnail && opts.audio_format.supports_embedded_cover() {
                 args.push("--embed-thumbnail".into());
             }
         }
         YtMode::Video => {
             args.extend([
                 "-f".into(),
-                opts.video_quality.format_expr().into(),
+                opts.video_quality.format_expr(opts.prefer_mp4_compat).into(),
                 "--merge-output-format".into(),
                 opts.video_container.cli().into(),
             ]);
+            if opts.embed_thumbnail {
+                args.push("--embed-thumbnail".into());
+            }
         }
+    }
+
+    if !opts.extra_args.trim().is_empty() {
+        args.extend(parse_extra_args(&opts.extra_args));
     }
 
     args.push("--".into());
@@ -876,8 +1595,22 @@ pub async fn run_ytdlp(
     tokio::fs::create_dir_all(out_dir)
         .await
         .map_err(|e| e.to_string())?;
-    let cookies_spec = resolve_cookies_arg(opts.cookies_browser)?;
-    let args = build_ytdlp_args(url, opts, out_dir, ffmpeg_path, cookies_spec.as_deref());
+    // Hold `prepared` alive across child execution so any RAII TempCookieFile stays on disk until exit.
+    let prepared = ytdlp_browsers::prepare_cookies_for_ytdlp(
+        opts.cookies_browser,
+        &opts.cookies_profile,
+        &opts.cookies_file,
+        &opts.cookies_container,
+    )?;
+    if let Some(summary) = prepared.summary() {
+        on_event(YtStreamEvent::Log(format!("[cookies] {summary}")));
+    }
+    let cookie_args = prepared.cli_args();
+    let deno_path = if opts.use_deno_js { detect_deno() } else { None };
+    if let Some(ref d) = deno_path {
+        on_event(YtStreamEvent::Log(format!("[js-runtime] Using Deno at {d}")));
+    }
+    let args = build_ytdlp_args(url, opts, out_dir, ffmpeg_path, &cookie_args, deno_path.as_deref());
     on_event(YtStreamEvent::Log(format!("$ yt-dlp {}", args.join(" "))));
     on_event(YtStreamEvent::Phase("Fetching info".into()));
 
@@ -1070,18 +1803,40 @@ mod tests {
     #[test]
     fn builds_audio_and_video_ytdlp_args() {
         let out = Path::new("C:\\Downloads\\Audio");
+        let base_opts = YtOptions {
+            mode: YtMode::Audio,
+            audio_format: YtAudioFormat::Wav,
+            audio_quality: "best".into(),
+            video_quality: YtVideoQuality::Best,
+            video_container: YtVideoContainer::Mp4,
+            prefer_mp4_compat: true,
+            cookies_browser: YtCookiesBrowser::Firefox,
+            cookies_profile: String::new(),
+            cookies_file: String::new(),
+            cookies_container: String::new(),
+            filename_template: "%(title).120s.%(ext)s".into(),
+            embed_metadata: true,
+            embed_thumbnail: true,
+            write_subtitles: false,
+            sub_langs: "en".into(),
+            split_chapters: false,
+            sponsorblock: "off".into(),
+            no_playlist: true,
+            use_deno_js: true,
+            remote_ejs: false,
+            force_ipv4: false,
+            rate_limit: String::new(),
+            retries: 5,
+            proxy: String::new(),
+            extra_args: String::new(),
+        };
         let a = build_ytdlp_args(
             "https://example.com/watch?v=1",
-            &YtOptions {
-                mode: YtMode::Audio,
-                audio_format: YtAudioFormat::Wav,
-                video_quality: YtVideoQuality::Best,
-                video_container: YtVideoContainer::Mp4,
-                cookies_browser: YtCookiesBrowser::Firefox,
-            },
+            &base_opts,
             out,
             Some("C:\\ffmpeg\\bin\\ffmpeg.exe"),
-            Some("firefox"),
+            &["--cookies-from-browser".into(), "firefox".into()],
+            Some("C:\\ASDK\\Shared\\bin\\deno.exe"),
         );
         assert!(a.contains(&"-x".to_string()));
         assert!(a.contains(&"wav".to_string()));
@@ -1089,38 +1844,68 @@ mod tests {
         assert!(a.contains(&"--ffmpeg-location".to_string()));
         assert!(a.contains(&"--cookies-from-browser".to_string()));
         assert!(a.contains(&"firefox".to_string()));
+        assert!(a.contains(&"--js-runtimes".to_string()));
         assert!(a.contains(&"--encoding".to_string()));
 
+        let v_opts = YtOptions {
+            mode: YtMode::Video,
+            audio_format: YtAudioFormat::Mp3,
+            video_quality: YtVideoQuality::Q1080,
+            cookies_browser: YtCookiesBrowser::None,
+            write_subtitles: true,
+            sponsorblock: "remove".into(),
+            force_ipv4: true,
+            extra_args: r#"--sleep-interval 2 --output-na-placeholder "unknown""#.into(),
+            ..base_opts
+        };
         let v = build_ytdlp_args(
             "https://example.com/watch?v=2",
-            &YtOptions {
-                mode: YtMode::Video,
-                audio_format: YtAudioFormat::Mp3,
-                video_quality: YtVideoQuality::Q1080,
-                video_container: YtVideoContainer::Mp4,
-                cookies_browser: YtCookiesBrowser::None,
-            },
+            &v_opts,
             out,
             None,
+            &[],
             None,
         );
         assert!(v.contains(&"--merge-output-format".to_string()));
-        assert!(v.iter().any(|x| x.contains("height<=1080")));
+        assert!(v.iter().any(|x| x.contains("avc1") && x.contains("height<=1080")));
+        assert!(v.contains(&"--write-subs".to_string()));
+        assert!(v.contains(&"--sponsorblock-remove".to_string()));
+        assert!(v.contains(&"-4".to_string()));
+        assert!(v.contains(&"--sleep-interval".to_string()));
+        assert!(v.contains(&"unknown".to_string()));
         assert!(!v.contains(&"--cookies-from-browser".to_string()));
     }
 
     #[test]
     fn decodes_win1252_and_formats_helpful_errors() {
-        let raw = b"ERROR: [youtube] abc: Sign in to confirm you\x92re not a bot.\r\n";
+        let raw = b"ERROR: [youtube] Bf6b-TwhF3A: Sign in to confirm you\x92re not a bot. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp\r\n";
         let decoded = decode_ytdlp_bytes(raw);
         assert!(decoded.contains("you're not a bot."));
         let friendly =
             format_friendly_ytdlp_error(Some(&decoded), Some(1), YtCookiesBrowser::None);
-        assert!(!friendly.contains("Some(1)"));
-        assert!(friendly.contains("Settings"));
+        assert!(!friendly.contains("github.com/yt-dlp"));
+        assert!(friendly.contains("Settings → yt-dlp"));
+        assert!(is_cookie_or_auth_error(&friendly));
+
+        let v20 = format_friendly_ytdlp_error(
+            Some("ERROR: Failed to decrypt with DPAPI / v20 app-bound"),
+            Some(1),
+            YtCookiesBrowser::Chrome,
+        );
+        assert!(v20.contains("App-Bound Encryption"));
+        assert!(v20.contains("Firefox/Waterfox"));
 
         let fallback = format_friendly_ytdlp_error(None, Some(1), YtCookiesBrowser::Chrome);
         assert_eq!(fallback, "yt-dlp failed (exit 1)");
+    }
+
+    #[test]
+    fn parses_quoted_extra_args_safely() {
+        assert_eq!(
+            parse_extra_args(r#"--foo "bar baz" --x 'hello world' -k"#),
+            vec!["--foo", "bar baz", "--x", "hello world", "-k"]
+        );
+        assert!(parse_extra_args("   ").is_empty());
     }
 
     #[test]

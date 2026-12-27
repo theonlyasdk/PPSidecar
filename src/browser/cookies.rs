@@ -371,12 +371,28 @@ mod imp {
         res
     }
 
+    pub fn read_cookies_at(
+        cookies_db: &Path,
+        family: BrowserFamily,
+        local_state: Option<&Path>,
+        label: &str,
+    ) -> Result<CookieImportResult, String> {
+        let browser = DetectedBrowser {
+            id: format!("direct:{}", cookies_db.display()),
+            label: label.to_string(),
+            family,
+            cookies_db: cookies_db.to_path_buf(),
+            local_state: local_state.map(Path::to_path_buf),
+        };
+        import_from_browser(&browser)
+    }
+
     fn copy_db_with_wal(src: &Path, dst: &Path) -> Result<(), String> {
         // Attempt normal copy first; if browser holds an exclusive lock (common for Chrome/Edge),
         // give a clear error message.
         std::fs::copy(src, dst).map_err(|e| {
             if e.raw_os_error() == Some(32) || e.raw_os_error() == Some(33) {
-                "Browser database is locked — close that browser and try again".to_string()
+                "Browser database is locked. Close that browser and try again.".to_string()
             } else {
                 format!("Cannot read cookies database: {e}")
             }
@@ -846,12 +862,32 @@ mod imp {
         tmp_db: &Path,
     ) -> Result<CookieImportResult, String> {
         let db = SqliteDb::open_readonly(tmp_db)?;
-        let stmt = db.prepare(
-            "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite FROM moz_cookies",
-        )?;
+        let (stmt, has_same_site, has_origin_attrs) = match db.prepare(
+            "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite, originAttributes FROM moz_cookies",
+        ) {
+            Ok(s) => (s, true, true),
+            Err(_) => match db.prepare(
+                "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite FROM moz_cookies",
+            ) {
+                Ok(s) => (s, true, false),
+                Err(_) => (
+                    db.prepare(
+                        "SELECT host, name, value, path, expiry, isSecure, isHttpOnly FROM moz_cookies",
+                    )?,
+                    false,
+                    false,
+                ),
+            },
+        };
 
         let mut cookies = Vec::new();
         while stmt.step_row() {
+            if has_origin_attrs {
+                let oa = stmt.col_text(8);
+                if oa.contains("userContextId=") || oa.contains("privateBrowsingId=") {
+                    continue;
+                }
+            }
             let domain = stmt.col_text(0);
             let name = stmt.col_text(1);
             if domain.is_empty() || name.is_empty() {
@@ -872,10 +908,14 @@ mod imp {
             };
             let is_secure = stmt.col_i64(5) != 0;
             let is_http_only = stmt.col_i64(6) != 0;
-            let same_site = match stmt.col_i64(7) {
-                2 => 2,
-                1 => 1,
-                _ => 0,
+            let same_site = if has_same_site {
+                match stmt.col_i64(7) {
+                    2 => 2,
+                    1 => 1,
+                    _ => 0,
+                }
+            } else {
+                0
             };
             cookies.push(ImportedCookie {
                 name,
@@ -905,6 +945,14 @@ mod imp {
         Vec::new()
     }
     pub fn import_from_browser(_: &DetectedBrowser) -> Result<CookieImportResult, String> {
+        Err("Cookie import is only supported on Windows".to_string())
+    }
+    pub fn read_cookies_at(
+        _: &std::path::Path,
+        _: BrowserFamily,
+        _: Option<&std::path::Path>,
+        _: &str,
+    ) -> Result<CookieImportResult, String> {
         Err("Cookie import is only supported on Windows".to_string())
     }
 }
@@ -969,6 +1017,140 @@ pub fn import_from_netscape_file(path: &std::path::Path) -> Result<CookieImportR
     })
 }
 
+/// Formats cookies as a standard Netscape `cookies.txt` file accepted by `yt-dlp`.
+pub fn format_netscape_cookies(cookies: &[ImportedCookie]) -> String {
+    fn clean(s: &str) -> String {
+        s.chars()
+            .filter(|c| !matches!(c, '\t' | '\r' | '\n' | '\0'))
+            .collect()
+    }
+    let mut out = String::from(
+        "# Netscape HTTP Cookie File\n# Generated temporarily by PPSidecar\n\n",
+    );
+    for c in cookies {
+        let domain = clean(&c.domain);
+        let name = clean(&c.name);
+        if domain.is_empty() || name.is_empty() {
+            continue;
+        }
+        let value = clean(&c.value);
+        let path = {
+            let p = clean(&c.path);
+            if p.is_empty() { "/".to_string() } else { p }
+        };
+        let include_sub = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
+        let secure = if c.is_secure { "TRUE" } else { "FALSE" };
+        let expiry = c
+            .expires_unix
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.floor() as u64)
+            .unwrap_or(0);
+        let prefix = if c.is_http_only { "#HttpOnly_" } else { "" };
+        out.push_str(&format!(
+            "{prefix}{domain}\t{include_sub}\t{path}\t{secure}\t{expiry}\t{name}\t{value}\n"
+        ));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CookieDomainStats {
+    pub youtube_total: usize,
+    pub youtube_auth: usize,
+    pub google_total: usize,
+}
+
+/// Counts YouTube vs Google cookies separately and checks for signed-in YouTube auth cookies
+/// (inspects domain and cookie name only, never cookie values).
+pub fn youtube_cookie_stats(cookies: &[ImportedCookie]) -> CookieDomainStats {
+    let mut stats = CookieDomainStats::default();
+    for c in cookies {
+        let d = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        let is_yt = d == "youtube.com" || d.ends_with(".youtube.com") || d == "youtu.be";
+        let is_google = d == "google.com" || d.ends_with(".google.com");
+        if is_yt {
+            stats.youtube_total += 1;
+            if matches!(
+                c.name.as_str(),
+                "LOGIN_INFO"
+                    | "SID"
+                    | "HSID"
+                    | "SSID"
+                    | "APISID"
+                    | "SAPISID"
+                    | "__Secure-1PSID"
+                    | "__Secure-3PSID"
+            ) {
+                stats.youtube_auth += 1;
+            }
+        } else if is_google {
+            stats.google_total += 1;
+        }
+    }
+    stats
+}
+
+/// Counts cookies matching YouTube authentication domains (never inspects values).
+pub fn count_youtube_cookies(cookies: &[ImportedCookie]) -> usize {
+    youtube_cookie_stats(cookies).youtube_total
+}
+
+/// RAII temporary `cookies.txt` file deleted automatically when the download finishes.
+pub struct TempCookieFile {
+    path: PathBuf,
+}
+
+impl TempCookieFile {
+    pub fn write(cookies: &[ImportedCookie]) -> Result<Self, String> {
+        cleanup_stale_temp_cookies();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "ppsidecar_ytcookies_{}_{}.txt",
+            std::process::id(),
+            nanos
+        ));
+        let body = format_netscape_cookies(cookies);
+        std::fs::write(&path, body.as_bytes())
+            .map_err(|e| format!("Failed to write temp cookies file: {e}"))?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempCookieFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Deletes any leftover temp cookie exports from crashed/interrupted runs older than 1 hour.
+pub fn cleanup_stale_temp_cookies() {
+    let dir = std::env::temp_dir();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with("ppsidecar_ytcookies_") && name.ends_with(".txt") {
+            let old = ent
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| t < cutoff)
+                .unwrap_or(false);
+            if old {
+                let _ = std::fs::remove_file(ent.path());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,5 +1174,39 @@ sub.example.com\tFALSE\t/app\tFALSE\t0\tpref\tdark\n";
         assert_eq!(list[0].expires_unix, Some(1900000000.0));
         assert_eq!(list[1].name, "pref");
         assert_eq!(list[1].expires_unix, None);
+    }
+
+    #[test]
+    fn formats_and_round_trips_netscape_cookies_and_counts_youtube() {
+        let cookies = vec![
+            ImportedCookie {
+                name: "SID".into(),
+                value: "val\twith\nstrip".into(),
+                domain: ".youtube.com".into(),
+                path: "/".into(),
+                expires_unix: Some(1900000000.9),
+                is_secure: true,
+                is_http_only: true,
+                same_site: 1,
+            },
+            ImportedCookie {
+                name: "other".into(),
+                value: "1".into(),
+                domain: "example.com".into(),
+                path: "/".into(),
+                expires_unix: None,
+                is_secure: false,
+                is_http_only: false,
+                same_site: 0,
+            },
+        ];
+        assert_eq!(count_youtube_cookies(&cookies), 1);
+        let text = format_netscape_cookies(&cookies);
+        assert!(text.contains("#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSID\tvalwithstrip"));
+        let parsed = parse_netscape_cookies(&text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].value, "valwithstrip");
+        assert!(parsed[0].is_http_only);
+        assert_eq!(parsed[1].expires_unix, None);
     }
 }

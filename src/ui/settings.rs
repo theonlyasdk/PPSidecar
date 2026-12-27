@@ -1,5 +1,8 @@
 use crate::cache;
-use crate::config::{self, DockMode, FavouritesDisplay, MediaViewMode, PinnedTab, UI_SCALE_PRESETS};
+use crate::config::{
+    self, DockMode, FavouritesDisplay, MediaViewMode, PinnedTab, SidebarPosition, TabBarPosition,
+    UI_SCALE_PRESETS,
+};
 use crate::providers::{self, ProviderCategory, guard::{HealthState, format_cooldown, now_unix}};
 use crate::state::{AppState, Route, SettingsTab};
 use crate::ui::components::{Paint, format_bytes, icon_glyph, setting_row, settings_section, switch_row};
@@ -25,8 +28,11 @@ pub fn view(
     let pane = if q.is_empty() {
         match tab {
             SettingsTab::General => general_pane(s, p, overlays),
+            SettingsTab::Apps => crate::ui::settings_apps::pane(s, p, overlays),
+            SettingsTab::Shortcuts => crate::ui::settings_shortcuts::pane(s, p, overlays),
             SettingsTab::Sources => sources_pane(s, p, overlays),
             SettingsTab::Browser => browser_pane(s, p, overlays),
+            SettingsTab::YtDlp => crate::ui::settings_ytdlp::pane(s, p, overlays),
             SettingsTab::Tools => tools_pane(s, p, overlays),
             SettingsTab::Storage => storage_pane(s, p, overlays),
             SettingsTab::About => about_pane(s, p),
@@ -42,30 +48,54 @@ pub fn view(
     let tab_bar = (!wide).then(|| {
         let idx = match tab {
             SettingsTab::General => 0,
-            SettingsTab::Sources => 1,
-            SettingsTab::Browser => 2,
-            SettingsTab::Tools => 3,
-            SettingsTab::Storage => 4,
-            SettingsTab::About => 5,
+            SettingsTab::Apps => 1,
+            SettingsTab::Shortcuts => 2,
+            SettingsTab::Sources => 3,
+            SettingsTab::Browser => 4,
+            SettingsTab::YtDlp => 5,
+            SettingsTab::Tools => 6,
+            SettingsTab::Storage => 7,
+            SettingsTab::About => 8,
         };
-        SegmentedControl::new(&["General", "Sources", "Browser", "Tools", "Storage", "About"], Some(idx))
-            .key("settings-tabs")
-            .label("Settings section")
-            .as_tabs()
-            .width(None)
-            .flat()
-            .on_pick(|s: &mut AppState, i, tx: &mut Tx| {
-                let target = match i {
-                    1 => SettingsTab::Sources,
-                    2 => SettingsTab::Browser,
-                    3 => SettingsTab::Tools,
-                    4 => SettingsTab::Storage,
-                    5 => SettingsTab::About,
-                    _ => SettingsTab::General,
-                };
-                s.navigate(Route::Settings(target), tx);
-            })
-            .build(k)
+        el().w_full()
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .child(
+                SegmentedControl::new(
+                    &[
+                        "General",
+                        "Target Apps",
+                        "Shortcuts",
+                        "Sources",
+                        "Browser",
+                        "yt-dlp",
+                        "Tools",
+                        "Storage",
+                        "About",
+                    ],
+                    Some(idx),
+                )
+                .key("settings-tabs")
+                .label("Settings section")
+                .as_tabs()
+                .fit()
+                .flat()
+                .on_pick(|s: &mut AppState, i, tx: &mut Tx| {
+                    let target = match i {
+                        1 => SettingsTab::Apps,
+                        2 => SettingsTab::Shortcuts,
+                        3 => SettingsTab::Sources,
+                        4 => SettingsTab::Browser,
+                        5 => SettingsTab::YtDlp,
+                        6 => SettingsTab::Tools,
+                        7 => SettingsTab::Storage,
+                        8 => SettingsTab::About,
+                        _ => SettingsTab::General,
+                    };
+                    s.navigate(Route::Settings(target), tx);
+                })
+                .build(k),
+            )
     });
 
     let is_about = q.is_empty() && tab == SettingsTab::About;
@@ -147,11 +177,14 @@ pub fn view(
 
 fn settings_rail(s: &AppState, p: Paint, active_tab: SettingsTab, width: f32) -> El {
     let k = p.k;
-    let items: [(&str, &Icon, &str, SettingsTab); 6] = [
+    let items: [(&str, &Icon, &str, SettingsTab); 9] = [
         ("stab-general", &ic::SLIDERS_HORIZONTAL, "General", SettingsTab::General),
+        ("stab-apps", &ic::APP_WINDOW, "Target Apps", SettingsTab::Apps),
+        ("stab-shortcuts", &ic::KEYBOARD, "Shortcuts", SettingsTab::Shortcuts),
         ("stab-sources", &ic::CPU, "Sources", SettingsTab::Sources),
         ("stab-browser", &ic::GLOBE, "Browser", SettingsTab::Browser),
-        ("stab-tools", &ic::DOWNLOAD, "Tools", SettingsTab::Tools),
+        ("stab-ytdlp", &ic::DOWNLOAD, "yt-dlp", SettingsTab::YtDlp),
+        ("stab-tools", &ic::SLIDERS_HORIZONTAL, "Tools", SettingsTab::Tools),
         ("stab-storage", &ic::HARD_DRIVE, "Storage", SettingsTab::Storage),
         ("stab-about", &ic::INFO, "About", SettingsTab::About),
     ];
@@ -234,66 +267,59 @@ fn zoom_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
         .build(p.k, overlays)
 }
 
-fn dock_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
-    let options = [
-        DockMode::Off.label(),
-        DockMode::Left.label(),
-        DockMode::Right.label(),
-    ];
-    Select::new("dock-select", &options)
-        .label("Dock position")
+fn tab_bar_pos_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
+    let options: Vec<&'static str> = TabBarPosition::ALL.iter().map(|m| m.label()).collect();
+    Select::new("tab-bar-pos-select", &options)
+        .label("Tab bar position")
         .appearance(SelectAppearance::Inline)
-        .current(Some(s.config.dock_mode.label()))
-        .open(s.is_overlay_open("dock-select"))
-        .on_toggle(|s: &mut AppState| s.toggle_overlay("dock-select"))
+        .current(Some(s.config.tab_bar_position.label()))
+        .open(s.is_overlay_open("tab-bar-pos-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("tab-bar-pos-select"))
         .on_close(|s: &mut AppState| s.open_overlay = None)
         .on_choose(|s: &mut AppState, v, _| {
-            let mode = match v {
-                "Left" => DockMode::Left,
-                "Right" => DockMode::Right,
-                _ => DockMode::Off,
-            };
-            s.set_dock_mode(mode);
+            s.set_tab_bar_position(TabBarPosition::from_label(v));
             s.open_overlay = None;
         })
         .build(p.k, overlays)
 }
 
-fn hotkey_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
-    let mut options: Vec<&'static str> = config::HOTKEY_PRESETS.iter().map(|(_, l)| *l).collect();
-    options.push("Custom…");
-    let current_owned = config::hotkey_label(&s.config.global_hotkey);
-    let sel = Select::new("hotkey-select", &options)
-        .label("Toggle shortcut")
+fn sidebar_pos_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
+    let options: Vec<&'static str> = SidebarPosition::ALL.iter().map(|m| m.label()).collect();
+    Select::new("sidebar-pos-select", &options)
+        .label("Sidebar position")
         .appearance(SelectAppearance::Inline)
-        .current(Some(current_owned.as_str()))
-        .open(s.is_overlay_open("hotkey-select"))
-        .on_toggle(|s: &mut AppState| s.toggle_overlay("hotkey-select"))
+        .current(Some(s.config.sidebar_position.label()))
+        .open(s.is_overlay_open("sidebar-pos-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("sidebar-pos-select"))
         .on_close(|s: &mut AppState| s.open_overlay = None)
         .on_choose(|s: &mut AppState, v, _| {
-            if v == "Custom…" {
-                s.shortcut_recording = true;
-            } else {
-                let chord = config::hotkey_chord(v);
-                s.set_global_hotkey(&chord);
-            }
+            s.set_sidebar_position(SidebarPosition::from_label(v));
             s.open_overlay = None;
         })
-        .build(p.k, overlays);
-    row()
-        .gap(6.0)
-        .center_y()
-        .child(if s.shortcut_recording {
-            Button::new("Press keys…")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .help("Press modifier + key (Esc to cancel)")
-                .on_press(|s: &mut AppState| s.shortcut_recording = false)
-                .build(p.k)
-                .key("hotkey-rec-cancel")
-        } else {
-            sel
+        .build(p.k, overlays)
+}
+
+fn dock_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
+    let options = [
+        DockMode::Top.label(),
+        DockMode::Left.label(),
+        DockMode::Bottom.label(),
+        DockMode::Right.label(),
+    ];
+    let cur = s.config.preferred_dock_mode();
+    Select::new("dock-select", &options)
+        .label("Dock position")
+        .appearance(SelectAppearance::Inline)
+        .current(Some(cur.label()))
+        .open(s.is_overlay_open("dock-select"))
+        .on_toggle(|s: &mut AppState| s.toggle_overlay("dock-select"))
+        .on_close(|s: &mut AppState| s.open_overlay = None)
+        .on_choose(|s: &mut AppState, v, _| {
+            let mode = DockMode::from_label(v);
+            s.set_dock_position(mode);
+            s.open_overlay = None;
         })
+        .build(p.k, overlays)
 }
 
 fn favourites_display_select(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
@@ -363,7 +389,7 @@ fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
         setting_row(p, &format!("pin-row-{}", tab.key_suffix()), Some(ic_ref), tab.label(), sw)
     }));
 
-    let mut root = col()
+    let root = col()
         .w_full()
         .gap(12.0)
         .child(settings_section(
@@ -385,9 +411,69 @@ fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                     "Media view",
                     media_view_select(s, p, overlays),
                 ),
+                setting_row(
+                    p,
+                    "tab-bar-pos-row",
+                    Some(if s.config.tab_bar_position == TabBarPosition::Bottom {
+                        &ic::PANEL_BOTTOM
+                    } else {
+                        &ic::PANEL_TOP
+                    }),
+                    "Tab bar position",
+                    tab_bar_pos_select(s, p, overlays),
+                ),
+                setting_row(
+                    p,
+                    "sidebar-pos-row",
+                    Some(if s.config.sidebar_position == SidebarPosition::Right {
+                        &ic::PANEL_RIGHT
+                    } else {
+                        &ic::PANEL_LEFT
+                    }),
+                    "Sidebar position",
+                    sidebar_pos_select(s, p, overlays),
+                ),
             ],
         ))
         .child(settings_section(p, "pinned-sec", "Favourites bar", pinned_rows))
+        .child(settings_section(
+            p,
+            "docking-sec",
+            "Docking",
+            [
+                setting_row(
+                    p,
+                    "dock-pos-row",
+                    Some(&ic::PANEL_RIGHT_CLOSE),
+                    "Dock position",
+                    dock_select(s, p, overlays),
+                ),
+                switch_row(
+                    p,
+                    "dock-stay-row",
+                    Some(&ic::PIN),
+                    "Stay docked",
+                    s.config.dock_mode != DockMode::Off || s.config.dock_pinned,
+                    |s| s.toggle_dock(),
+                ),
+                switch_row(
+                    p,
+                    "dock-autocollapse",
+                    Some(&ic::PANEL_LEFT_CLOSE),
+                    "Auto-collapse",
+                    s.config.auto_collapse,
+                    |s| s.set_auto_collapse(!s.config.auto_collapse),
+                ),
+                switch_row(
+                    p,
+                    "dock-autotarget",
+                    Some(&ic::APP_WINDOW),
+                    "Auto-dock target apps",
+                    s.config.auto_dock_target_apps,
+                    |s| s.set_auto_dock_target_apps(!s.config.auto_dock_target_apps),
+                ),
+            ],
+        ))
         .child(settings_section(
             p,
             "window-sec",
@@ -413,7 +499,7 @@ fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                     p,
                     "win-autohide",
                     Some(&ic::EYE),
-                    "Follow Premiere focus",
+                    "Follow target app focus",
                     s.config.auto_hide_premiere,
                     |s| s.set_auto_hide_premiere(!s.config.auto_hide_premiere),
                 ),
@@ -436,9 +522,17 @@ fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                 setting_row(
                     p,
                     "win-hotkey-row",
-                    Some(&ic::COMMAND),
-                    "Toggle shortcut",
-                    hotkey_select(s, p, overlays),
+                    Some(&ic::KEYBOARD),
+                    "Shortcuts",
+                    Button::new("Customize")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .help("Shortcuts: open the Shortcuts page to customize key bindings")
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.navigate(Route::Settings(SettingsTab::Shortcuts), tx);
+                        })
+                        .build(p.k)
+                        .key("open-shortcuts-btn"),
                 ),
                 switch_row(
                     p,
@@ -450,32 +544,6 @@ fn general_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                 ),
             ],
         ));
-
-    // Docking is enabled & shown only while Adobe Premiere Pro is running.
-    if s.premiere_open {
-        root = root.child(settings_section(
-            p,
-            "docking-sec",
-            "Docking",
-            [
-                setting_row(
-                    p,
-                    "dock-pos-row",
-                    Some(&ic::PANEL_RIGHT_CLOSE),
-                    "Dock position",
-                    dock_select(s, p, overlays),
-                ),
-                switch_row(
-                    p,
-                    "dock-autocollapse",
-                    Some(&ic::PANEL_LEFT_CLOSE),
-                    "Auto-collapse",
-                    s.config.auto_collapse,
-                    |s| s.set_auto_collapse(!s.config.auto_collapse),
-                ),
-            ],
-        ));
-    }
 
     root
 }
@@ -508,7 +576,7 @@ fn source_health_control(s: &AppState, p: Paint, id: &str, missing_key: bool) ->
         let tip = h
             .message
             .clone()
-            .unwrap_or_else(|| "Rate-limited — cooling down".into());
+            .unwrap_or_else(|| "Rate-limited: cooling down".into());
         let id_reset = id.to_string();
         return Some(
             row()
@@ -1049,22 +1117,13 @@ fn browser_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
         );
     }
 
-    let ytdlp_labels: Vec<&'static str> = config::YtCookiesBrowser::ALL
-        .iter()
-        .map(|b| b.label())
-        .collect();
-    let ytdlp_select = Select::new("ytdlp-cookies-select", &ytdlp_labels)
-        .label("yt-dlp browser cookies")
-        .appearance(SelectAppearance::Inline)
-        .current(Some(s.config.ytdlp_cookies_browser.label()))
-        .open(s.is_overlay_open("ytdlp-cookies-select"))
-        .on_toggle(|s: &mut AppState| s.toggle_overlay("ytdlp-cookies-select"))
-        .on_close(|s: &mut AppState| s.open_overlay = None)
-        .on_choose(|s: &mut AppState, v, _| {
-            s.set_ytdlp_cookies_browser(config::YtCookiesBrowser::from_label(v));
-            s.open_overlay = None;
-        })
-        .build(k, overlays);
+    let open_ytdlp_btn = Button::new("Open yt-dlp")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .help("Open yt-dlp: go to yt-dlp settings and cookie options")
+        .on_press(|s: &mut AppState, tx: &mut Tx| s.navigate(Route::Settings(SettingsTab::YtDlp), tx))
+        .build(k)
+        .key("br-open-ytdlp-btn");
 
     let br_zoom_labels: Vec<&'static str> = config::BROWSER_ZOOM_PRESETS
         .iter()
@@ -1197,8 +1256,8 @@ fn browser_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                 p,
                 "ytdlp-cookies-row",
                 Some(&ic::DOWNLOAD),
-                "Browser cookies",
-                ytdlp_select,
+                "Cookies & options moved to yt-dlp",
+                open_ytdlp_btn,
             )],
         ))
 }
@@ -1246,6 +1305,11 @@ fn tools_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                     ButtonVariant::Contrast
                 })
                 .control_size(ControlSize::Small)
+                .help(if installed {
+                    format!("Update {}: check for a newer release and update it", id.name())
+                } else {
+                    format!("Install {}: download and set up this tool automatically", id.name())
+                })
                 .disabled(s.tool_update_dialog.as_ref().is_some_and(|d| d.busy))
                 .on_press(move |s: &mut AppState| s.start_tool_update(id))
                 .build(k)
@@ -1290,14 +1354,14 @@ fn tools_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
         p,
         "tools-bin-row",
         Some(&ic::FOLDER),
-        "Shared bin folder",
+        "Tools folder",
         row()
             .gap(6.0)
             .center_y()
             .child(
                 IconButton::new(&ic::REFRESH_CW)
                     .label("Rescan")
-                    .help("Rescan installed tools")
+                    .help("Rescan tools: refresh installed tool versions and paths")
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .disabled(s.tools_info_loading)
@@ -1306,8 +1370,10 @@ fn tools_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
                     .key("tools-rescan-btn"),
             )
             .child(
-                Button::new("Open")
-                    .variant(ButtonVariant::Neutral)
+                IconButton::new(&ic::FOLDER)
+                    .label("Open tools folder")
+                    .help("Open tools folder: open the managed tools directory in Explorer")
+                    .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut AppState| {
                         let dir = cache::shared_bin_dir();
@@ -1567,23 +1633,26 @@ fn tools_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
         ))
 }
 
-fn tool_update_dialog_overlay(p: Paint, dlg: &crate::state::ToolUpdateDialog) -> El {
+pub fn tool_update_dialog_overlay(p: Paint, dlg: &crate::state::ToolUpdateDialog) -> El {
     let k = p.k;
     let pct = (dlg.progress.clamp(0.0, 1.0) * 100.0).round() as i32;
     let fill_flex = dlg.progress.clamp(0.0, 1.0);
     let rem_flex = (1.0 - fill_flex).max(0.0);
+    let copied = dlg.copied_at.is_some();
 
     let bar = row()
         .w_full()
-        .h(4.0)
-        .radius(2.0)
+        .h(5.0)
+        .radius(2.5)
         .fill(k.c.layer_03)
         .child(
             el().grow(fill_flex)
                 .h_full()
-                .radius(2.0)
+                .radius(2.5)
                 .fill(if dlg.error.is_some() {
                     k.c.danger.icon
+                } else if dlg.done_msg.is_some() || dlg.up_to_date_version.is_some() {
+                    k.c.success.icon
                 } else {
                     k.c.bg_contrast
                 })
@@ -1591,15 +1660,130 @@ fn tool_update_dialog_overlay(p: Paint, dlg: &crate::state::ToolUpdateDialog) ->
         )
         .child(el().grow(rem_flex).h_full().a11y_hidden());
 
+    let log_box = dlg.log_open.then(|| {
+        let mut log_col = col()
+            .key("tool-upd-log-body")
+            .w_full()
+            .max_h(160.0)
+            .padding(8.0)
+            .gap(2.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_01)
+            .border(p.hair, k.c.border_muted)
+            .scroll(ScrollSpec::default())
+            .selection_group(true);
+        let skip = dlg.log.len().saturating_sub(200);
+        for line in dlg.log.iter().skip(skip) {
+            let color = if line.contains("ERROR:") {
+                k.c.danger.icon
+            } else if line.contains("WARNING:") {
+                k.c.warning.icon
+            } else if line.starts_with('$') {
+                k.c.text_base
+            } else {
+                k.c.text_muted
+            };
+            log_col = log_col.child(
+                text(line.clone())
+                    .font(k.ty.mono)
+                    .color(color)
+                    .wrap()
+                    .selectable(true),
+            );
+        }
+        log_col
+    });
+
+    let toggle_log_btn = (!dlg.log.is_empty()).then(|| {
+        IconButton::new(&ic::TERMINAL)
+            .label(if dlg.log_open { "Hide CLI log" } else { "Show CLI log" })
+            .help(if dlg.log_open {
+                "Hide CLI log: collapse command output details"
+            } else {
+                "Show CLI log: expand command output details"
+            })
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .pressed(dlg.log_open)
+            .on_press(|s: &mut AppState| {
+                if let Some(d) = s.tool_update_dialog.as_mut() {
+                    d.log_open = !d.log_open;
+                }
+            })
+            .build(k)
+            .key("tool-upd-toggle-log")
+    });
+
+    let copy_btn = (!dlg.log.is_empty()).then(|| {
+        IconButton::new(if copied { &ic::CHECK } else { &ic::COPY })
+            .label(if copied { "Copied log" } else { "Copy log" })
+            .help(if copied {
+                "Copied: command output is in your clipboard"
+            } else {
+                "Copy log: copy command output to clipboard"
+            })
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut AppState| s.copy_tool_update_log())
+            .build(k)
+            .key("tool-upd-copy-btn")
+    });
+
+    let retry_btn = (!dlg.busy && dlg.done_msg.is_none() && dlg.up_to_date_version.is_none()).then(|| {
+        Button::new("Retry")
+            .variant(ButtonVariant::Contrast)
+            .icon(&ic::ROTATE_CW)
+            .control_size(ControlSize::Small)
+            .help("Retry: run the setup or update again")
+            .on_press(|s: &mut AppState| s.retry_tool_update())
+            .build(k)
+            .key("tool-upd-retry-btn")
+    });
+
+    let force_btn = (!dlg.busy && dlg.up_to_date_version.is_some()).then(|| {
+        Button::new("Update anyway")
+            .variant(ButtonVariant::Neutral)
+            .icon(&ic::REFRESH_CW)
+            .control_size(ControlSize::Small)
+            .help("Update anyway: reinstall or update even though the latest version is installed")
+            .on_press(|s: &mut AppState| s.force_tool_update())
+            .build(k)
+            .key("tool-upd-force-btn")
+    });
+
+    let primary_btn = if dlg.busy {
+        Button::new("Cancel")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .help("Cancel: stop the running setup or update")
+            .on_press(|s: &mut AppState| s.cancel_tool_update())
+            .build(k)
+            .key("tool-upd-cancel-btn")
+    } else {
+        Button::new("Close")
+            .variant(if dlg.done_msg.is_some() || dlg.up_to_date_version.is_some() {
+                ButtonVariant::Contrast
+            } else {
+                ButtonVariant::Neutral
+            })
+            .control_size(ControlSize::Small)
+            .help("Close: dismiss this setup dialog")
+            .on_press(|s: &mut AppState| s.close_tool_update_dialog())
+            .build(k)
+            .key("tool-upd-close-btn")
+    };
+
     let card = col()
         .key("tool-update-card")
         .w_full()
-        .max_w(380.0)
+        .max_w(460.0)
         .padding(16.0)
-        .gap(12.0)
+        .gap(10.0)
         .radius(k.radius.lg)
         .fill(k.c.bg_deep)
         .border(p.hair, k.c.border_base)
+        .hit()
+        .on_press(|_: &mut AppState| {})
         .child(
             row()
                 .w_full()
@@ -1611,7 +1795,7 @@ fn tool_update_dialog_overlay(p: Paint, dlg: &crate::state::ToolUpdateDialog) ->
                         .center_y()
                         .children(dlg.busy.then(|| rune_kit::Spinner::new().size(13.0).build(k)))
                         .child(
-                            text(format!("{} update", dlg.tool_id.name()))
+                            text(format!("{} setup", dlg.tool_id.name()))
                                 .font(p.label())
                                 .color(k.c.text_base),
                         ),
@@ -1619,44 +1803,72 @@ fn tool_update_dialog_overlay(p: Paint, dlg: &crate::state::ToolUpdateDialog) ->
                 .child(text(format!("{pct}%")).font(k.ty.mono).color(k.c.text_muted)),
         )
         .child(bar)
-        .child(text(dlg.status.clone()).font(p.caption()).color(k.c.text_muted).wrap())
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(text(dlg.step.clone()).font(p.caption()).color(k.c.text_base))
+                .child(
+                    text(dlg.detail.clone())
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .max_lines(2)
+                        .selectable(true),
+                ),
+        )
         .children(dlg.done_msg.as_ref().map(|m| {
-            text(m.clone()).font(p.caption()).color(k.c.success.icon).wrap()
+            text(m.clone())
+                .font(p.caption())
+                .color(k.c.success.icon)
+                .wrap()
+                .selectable(true)
+        }))
+        .children(dlg.up_to_date_version.as_ref().map(|ver| {
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(icon_glyph(&ic::CHECK, 13.0, k.c.success.icon))
+                .child(
+                    text(format!("Already on the latest version ({ver})."))
+                        .font(p.caption())
+                        .color(k.c.success.icon)
+                        .wrap()
+                        .selectable(true),
+                )
         }))
         .children(dlg.error.as_ref().map(|e| {
-            text(e.clone()).font(p.caption()).color(k.c.danger.icon).wrap()
+            text(e.clone())
+                .font(p.caption())
+                .color(k.c.danger.icon)
+                .wrap()
+                .selectable(true)
         }))
+        .children(log_box)
         .child(
             row()
                 .w_full()
-                .justify_end()
+                .justify_between()
+                .center_y()
                 .gap(6.0)
                 .child(
-                    Button::new(if dlg.busy { "Updating…" } else { "Close" })
-                        .variant(if dlg.busy {
-                            ButtonVariant::Neutral
-                        } else {
-                            ButtonVariant::Contrast
-                        })
-                        .control_size(ControlSize::Small)
-                        .disabled(dlg.busy)
-                        .on_press(|s: &mut AppState| s.close_tool_update_dialog())
-                        .build(k)
-                        .key("tool-upd-close-btn"),
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .children(toggle_log_btn)
+                        .children(copy_btn),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .children(retry_btn)
+                        .children(force_btn)
+                        .child(primary_btn),
                 ),
         );
 
-    el().key("tool-update-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .padding(20.0)
-        .center()
-        .child(
-            el().key("tool-update-scrim")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(Color::srgba_u8(0, 0, 0, 175))
-                .on_press(|s: &mut AppState| s.close_tool_update_dialog()),
-        )
-        .child(card)
+    crate::ui::components::modal_backdrop("tool-update", card, |s| s.close_tool_update_dialog())
 }
 
 fn storage_pane(s: &AppState, p: Paint, overlays: &mut Vec<El>) -> El {
@@ -1825,6 +2037,7 @@ fn about_pane(s: &AppState, p: Paint) -> El {
     })
     .icon(&ic::REFRESH_CW)
     .control_size(ControlSize::Small)
+    .help("Check for updates: check GitHub for a newer version of PPSidecar")
     .disabled(s.update_checking || s.update_downloading)
     .on_press(|s: &mut AppState| {
         if s.update_available.is_some() {
@@ -1939,7 +2152,7 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
     let matches = |terms: &[&str]| terms.iter().any(|t| t.to_lowercase().contains(q));
 
     // Appearance
-    if matches(&["zoom", "scale", "appearance", "ui size", "bento", "cards", "media view", "grid", "masonry"]) {
+    if matches(&["zoom", "scale", "appearance", "ui size", "bento", "cards", "media view", "grid", "masonry", "tab bar", "bottom", "top", "sidebar", "left", "right"]) {
         sections.push(settings_section(
             p,
             "sr-appearance",
@@ -1952,6 +2165,20 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
                     Some(&ic::LAYOUT_GRID),
                     "Media view",
                     media_view_select(s, p, overlays),
+                ),
+                setting_row(
+                    p,
+                    "sr-tab-bar-pos",
+                    Some(&ic::PANEL_TOP),
+                    "Tab bar position",
+                    tab_bar_pos_select(s, p, overlays),
+                ),
+                setting_row(
+                    p,
+                    "sr-sidebar-pos",
+                    Some(&ic::PANEL_LEFT),
+                    "Sidebar position",
+                    sidebar_pos_select(s, p, overlays),
                 ),
             ],
         ));
@@ -2046,16 +2273,24 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
         sections.push(settings_section(p, "sr-window", "Window", window_rows));
     }
 
-    // Docking (only when Premiere is open)
-    if s.premiere_open {
+    // Docking (always searchable)
+    {
         let mut dock_rows = Vec::new();
-        if matches(&["dock position", "docking", "left", "right", "premiere"]) {
+        if matches(&["dock position", "docking", "top", "left", "bottom", "right", "stay docked", "pin"]) {
             dock_rows.push(setting_row(
                 p,
                 "sr-dock-pos",
                 Some(&ic::PANEL_RIGHT_CLOSE),
                 "Dock position",
                 dock_select(s, p, overlays),
+            ));
+            dock_rows.push(switch_row(
+                p,
+                "sr-dock-stay",
+                Some(&ic::PIN),
+                "Stay docked",
+                s.config.dock_mode != DockMode::Off || s.config.dock_pinned,
+                |s| s.toggle_dock(),
             ));
         }
         if matches(&["auto-collapse", "autocollapse", "collapse", "docking"]) {
@@ -2073,6 +2308,14 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
         }
     }
 
+    if matches(&["target", "app", "apps", "exe", "blender", "premiere", "after effects", "resolve", "auto-dock", "sidebar"]) {
+        sections.push(crate::ui::settings_apps::pane(s, p, overlays));
+    }
+
+    if matches(&["shortcut", "shortcuts", "hotkey", "keybind", "binding", "ctrl", "shift", "alt", "dock"]) {
+        sections.push(crate::ui::settings_shortcuts::pane(s, p, overlays));
+    }
+
     // Media Sources (per-row match across all 19 registered providers + custom web pages)
     let mut source_rows = Vec::new();
     for def in providers::PROVIDER_DEFS {
@@ -2087,9 +2330,14 @@ fn search_results_pane(s: &AppState, p: Paint, q: &str, overlays: &mut Vec<El>) 
         sections.push(custom_pages_section(s, p));
     }
 
-    // Browser Cookie Import & yt-dlp cookies
-    if matches(&["cookie", "browser", "chrome", "firefox", "cromite", "waterfox", "thorium", "helium", "brave", "edge", "opera", "vivaldi", "yt-dlp", "ytdlp", "youtube", "music", "import", "cookies.txt", "zoom", "search engine", "home", "bookmark", "popup", "mute", "clear"]) {
+    // Browser Cookie Import
+    if matches(&["cookie", "browser", "zoom", "search engine", "home", "bookmark", "popup", "mute", "clear"]) {
         sections.push(browser_pane(s, p, overlays));
+    }
+
+    // Dedicated yt-dlp section
+    if matches(&["yt-dlp", "ytdlp", "youtube", "music", "video", "cookie", "cookies.txt", "chrome", "firefox", "brave", "edge", "opera", "waterfox", "librewolf", "floorp", "zen", "mullvad", "tor", "vivaldi", "arc", "dia", "comet", "cromite", "thorium", "helium", "supermium", "yandex", "proxy", "subtitle", "sponsorblock", "deno", "ipv4", "playlist", "chapter"]) {
+        sections.push(crate::ui::settings_ytdlp::pane(s, p, overlays));
     }
 
     // Tools & preferences

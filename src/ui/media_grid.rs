@@ -485,9 +485,9 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
 
     if !s.show_saved && s.search_mode.is_stub() {
         let (st_ic, title, desc) = match s.search_mode {
-            SearchMode::Video => (&ic::VIDEO, "Stock Video — Coming soon", "Free B-roll search from Pexels & Pixabay is planned for a future update."),
-            SearchMode::Sfx => (&ic::VOLUME_2, "Sound Effects — Coming soon", "Quick SFX previews from Freesound & Pixabay Audio are planned next."),
-            _ => (&ic::MUSIC, "Music — Coming soon", "Royalty-free background tracks for Premiere Pro are planned next."),
+            SearchMode::Video => (&ic::VIDEO, "Stock Video (Coming soon)", "Free B-roll search from Pexels & Pixabay is planned for a future update."),
+            SearchMode::Sfx => (&ic::VOLUME_2, "Sound Effects (Coming soon)", "Quick SFX previews from Freesound & Pixabay Audio are planned next."),
+            _ => (&ic::MUSIC, "Music (Coming soon)", "Royalty-free background tracks for Premiere Pro are planned next."),
         };
         grid_col = grid_col.child(
             col()

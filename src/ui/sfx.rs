@@ -1,7 +1,7 @@
 use crate::cache;
 use crate::state::AppState;
 use crate::tools::sfx;
-use crate::ui::components::{Paint, icon_glyph, solid_btn, tile_icon_btn};
+use crate::ui::components::{Paint, icon_glyph, search_submit_btn, solid_btn, tile_icon_btn};
 use crate::ui::icons as ic;
 use rune::{Color, Cursor, DragItem, El, ScrollSpec, col, el, row, text};
 use rune_kit::{Spinner, TextInput};
@@ -15,26 +15,13 @@ pub fn view(s: &AppState, p: Paint, avail_w: f32, overlays: &mut Vec<El>) -> El 
         overlays.push(crate::ui::components::item_info_overlay(s, p, modal));
     }
 
-    let search_btn = el()
-        .key("sfx-search-btn")
-        .role("button")
-        .label("Search")
-        .help("Search Myinstants")
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .w(24.0)
-        .h(24.0)
-        .center()
-        .radius(k.radius.sm)
-        .fill(k.c.bg_contrast)
-        .hover(k.on(k.c.contrast_hover, k.c.bg_contrast))
-        .press(k.c.pressed)
-        .on_press(|s: &mut AppState| s.start_sfx_search(false))
-        .child(if s.sfx_loading {
-            Spinner::new().size(12.0).build(k)
-        } else {
-            icon_glyph(&ic::SEARCH, 13.0, k.c.text_contrast)
-        });
+    let search_btn = search_submit_btn(
+        p,
+        "sfx-search-btn",
+        s.sfx_loading,
+        "Search Myinstants: find sound effects matching your query",
+        |s: &mut AppState| s.start_sfx_search(false),
+    );
 
     let search_input = TextInput::new(&s.sfx_query)
         .width(None)

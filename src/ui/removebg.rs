@@ -48,8 +48,12 @@ fn mini_checker_texture() -> &'static rune::Pixels {
     })
 }
 
-pub fn view(s: &AppState, p: Paint, _avail_w: f32, _overlays: &mut Vec<El>) -> El {
+pub fn view(s: &AppState, p: Paint, _avail_w: f32, overlays: &mut Vec<El>) -> El {
     let k = p.k;
+
+    if let Some(dlg) = s.tool_update_dialog.as_ref() {
+        overlays.push(crate::ui::settings::tool_update_dialog_overlay(p, dlg));
+    }
 
     let engine_seg = SegmentedControl::new(
         &["Auto", "AI", "Fast"],
@@ -350,11 +354,50 @@ pub fn view(s: &AppState, p: Paint, _avail_w: f32, _overlays: &mut Vec<El>) -> E
         .children(fast_sliders);
 
     let mut actions = row().w_full().justify_between().center_y().gap(8.0);
+    let install_ai_banner = (s.tools_probe_done && s.rmbg_python.is_none()).then(|| {
+        row()
+            .key("rmbg-install-ai-bar")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(p.hair, k.c.border_muted)
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon_glyph(&ic::SPARKLES, 14.0, k.c.icon_muted))
+                    .child(
+                        text("AI engine (Python + rembg) not set up")
+                            .font(p.caption())
+                            .color(k.c.text_base)
+                            .max_lines(1),
+                    ),
+            )
+            .child(solid_btn(
+                p,
+                "rmbg-install-ai-btn",
+                Some(&ic::DOWNLOAD),
+                "Install AI",
+                true,
+                s.tool_update_dialog.as_ref().is_some_and(|d| d.busy),
+                26.0,
+                |s: &mut AppState| s.start_tool_update(crate::tools::updater::ToolId::Rembg),
+            ))
+    });
+
     let err_text = s.rmbg_error.as_ref().map(|e| {
         text(e.clone())
             .font(p.caption())
             .color(k.c.danger.icon)
-            .clip_x()
+            .max_lines(2)
+            .selectable(true)
     });
     let mut right_btns = row().gap(6.0).center_y();
     if let Some(out_p) = s.rmbg_output_path.clone() {
@@ -394,6 +437,7 @@ pub fn view(s: &AppState, p: Paint, _avail_w: f32, _overlays: &mut Vec<El>) -> E
         .padding(12.0)
         .gap(10.0)
         .child(header)
+        .children(install_ai_banner)
         .child(stage)
         .children(meta_row)
         .child(controls_card)

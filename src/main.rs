@@ -12,8 +12,8 @@ mod tools;
 mod ui;
 
 use crate::platform::docking::{
-    EDGE_OVERHANG, MAX_EXPANDED_WIDTH, MIN_EXPANDED_WIDTH, SlideAnimator,
-    compute_dock_rect_with_monitor, update_hover_collapse,
+    EDGE_OVERHANG, MAX_EXPANDED_HEIGHT, MAX_EXPANDED_WIDTH, MIN_EXPANDED_HEIGHT,
+    MIN_EXPANDED_WIDTH, SlideAnimator, compute_dock_rect_4edge, update_hover_collapse,
 };
 use crate::platform::tray::{self, TrayAction};
 use crate::platform::win32;
@@ -35,7 +35,10 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
         let mut styled_for: Option<*mut std::ffi::c_void> = None;
         let mut animator = SlideAnimator::new(shared.collapsed.load(Ordering::Relaxed));
         let mut persisted_width = shared.expanded_width.load(Ordering::Relaxed);
+        let mut persisted_height = shared.expanded_height.load(Ordering::Relaxed);
         let mut pending_width: Option<(i32, Instant)> = None;
+        let mut pending_height: Option<(i32, Instant)> = None;
+        let mut was_auto_docked = false;
 
         loop {
             let sleep_ms = if animator.is_animating() { 10 } else { 55 };
@@ -60,39 +63,81 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
                 styled_for = Some(self_hwnd);
             }
 
-            // Always monitor whether a supported editing host (Premiere Pro, After Effects,
-            // DaVinci Resolve) is open so the dock button & docking behavior enable/disable.
+            // Dynamically monitor all user-configured Target Apps.
             let ppro_valid = cached_ppro_hwnd
                 .map(win32::is_valid_visible_window)
                 .unwrap_or(false);
+            let targets_snapshot = shared
+                .target_apps
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             if !ppro_valid || last_ppro_scan.elapsed() >= Duration::from_secs(1) {
-                let found = win32::find_host_window();
-                cached_ppro_hwnd = found.map(|(_, h)| h);
-                if let Some((host, _)) = found {
-                    if let Ok(mut g) = shared.host_label.lock() {
-                        let next = host.label();
-                        if *g != next {
-                            *g = next;
-                            handle.wake();
-                        }
+                let found = win32::find_target_window(&targets_snapshot);
+                cached_ppro_hwnd = found.as_ref().map(|m| m.hwnd);
+                let next_label = found
+                    .map(|m| m.name)
+                    .unwrap_or_else(|| "Desktop".to_string());
+                if let Ok(mut g) = shared.host_label.lock() {
+                    if *g != next_label {
+                        *g = next_label;
+                        handle.wake();
                     }
                 }
                 last_ppro_scan = Instant::now();
             }
-            let is_ppro_open = cached_ppro_hwnd.is_some();
-            if shared.premiere_open.swap(is_ppro_open, Ordering::Relaxed) != is_ppro_open {
+            let is_target_open = cached_ppro_hwnd.is_some();
+            if shared.premiere_open.swap(is_target_open, Ordering::Relaxed) != is_target_open {
                 handle.wake();
             }
 
-            // 1) Auto-show / auto-hide with Premiere Pro focus
+            // Auto-enter docked sidebar mode when a configured Target App opens.
+            let auto_dock = shared.auto_dock_target_apps.load(Ordering::Relaxed);
+            let dock_pinned = shared.dock_pinned.load(Ordering::Relaxed);
+            let mut mode = u8_to_dock(shared.dock_mode.load(Ordering::Relaxed));
+            if auto_dock && is_target_open && mode == config::DockMode::Off && !was_auto_docked {
+                let pref = u8_to_dock(shared.dock_position.load(Ordering::Relaxed));
+                let edge = if pref == config::DockMode::Off {
+                    config::DockMode::Right
+                } else {
+                    pref
+                };
+                was_auto_docked = true;
+                shared
+                    .dock_mode
+                    .store(crate::state::dock_to_u8(edge), Ordering::Relaxed);
+                mode = edge;
+                handle.update(move |s: &mut AppState, _| {
+                    s.config.dock_mode = edge;
+                    s.sync_webview(s.route == Route::Browser);
+                });
+            } else if !is_target_open && was_auto_docked {
+                was_auto_docked = false;
+                if !dock_pinned && mode != config::DockMode::Off {
+                    shared
+                        .dock_mode
+                        .store(crate::state::dock_to_u8(config::DockMode::Off), Ordering::Relaxed);
+                    mode = config::DockMode::Off;
+                    handle.update(move |s: &mut AppState, _| {
+                        s.config.dock_mode = config::DockMode::Off;
+                        s.dock_attached = false;
+                        s.has_edge_overhang = false;
+                        s.set_collapsed(false);
+                    });
+                }
+            }
+
+            // 1) Auto-show / auto-hide following configured Target App focus
             if shared.auto_hide_premiere.load(Ordering::Relaxed)
                 && last_focus_tick.elapsed() >= Duration::from_millis(320)
             {
                 last_focus_tick = Instant::now();
                 if let Some(exe) = win32::foreground_exe_name() {
-                    let is_premiere = exe.contains("adobe premiere pro");
+                    let is_target = targets_snapshot
+                        .iter()
+                        .any(|t| t.enabled && t.matches_exe(&exe));
                     let is_self = exe.contains("ppsidecar");
-                    if is_premiere {
+                    if is_target {
                         seen_premiere = true;
                         shared.manual_override.store(false, Ordering::Relaxed);
                         if !win32::is_window_visible(self_hwnd) {
@@ -108,9 +153,8 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
                 }
             }
 
-            // 2) Dock-to-Premiere & collapsible persistent edge strip (only when Premiere is open)
-            let mode = u8_to_dock(shared.dock_mode.load(Ordering::Relaxed));
-            if mode == config::DockMode::Off || !is_ppro_open {
+            // 2) Dock to target app OR standalone monitor work-area edge (when pinned/toggled ON)
+            if mode == config::DockMode::Off {
                 if shared.dock_attached.swap(false, Ordering::Relaxed) {
                     shared.collapsed.store(false, Ordering::Relaxed);
                     shared.has_edge_overhang.store(false, Ordering::Relaxed);
@@ -120,25 +164,26 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
                 continue;
             }
 
-            let Some(ppro_hwnd) = cached_ppro_hwnd else {
-                continue;
-            };
+            let target_hwnd = cached_ppro_hwnd;
+            let has_target_app = target_hwnd.is_some();
             if !shared.dock_attached.swap(true, Ordering::Relaxed) {
                 handle.wake();
             }
 
-            if win32::is_minimized(ppro_hwnd) {
-                if win32::is_window_visible(self_hwnd) {
-                    win32::set_window_visible(self_hwnd, false);
-                    if let Ok(mut g) = shared.dock_rt.lock() {
-                        g.self_hidden_by_ppro_min = true;
+            if let Some(t_hwnd) = target_hwnd {
+                if win32::is_minimized(t_hwnd) && !dock_pinned {
+                    if win32::is_window_visible(self_hwnd) {
+                        win32::set_window_visible(self_hwnd, false);
+                        if let Ok(mut g) = shared.dock_rt.lock() {
+                            g.self_hidden_by_ppro_min = true;
+                        }
                     }
-                }
-                continue;
-            } else if let Ok(mut g) = shared.dock_rt.lock() {
-                if g.self_hidden_by_ppro_min {
-                    g.self_hidden_by_ppro_min = false;
-                    win32::set_window_visible(self_hwnd, true);
+                    continue;
+                } else if let Ok(mut g) = shared.dock_rt.lock() {
+                    if g.self_hidden_by_ppro_min {
+                        g.self_hidden_by_ppro_min = false;
+                        win32::set_window_visible(self_hwnd, true);
+                    }
                 }
             }
 
@@ -146,7 +191,7 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
                 continue;
             }
 
-            // Track user-initiated width resize while expanded
+            // Track user-initiated width or height resize while expanded
             let is_collapsed_now = shared.collapsed.load(Ordering::Relaxed);
             if !is_collapsed_now && !animator.is_animating() && animator.cur >= 0.999 {
                 let recent_set = shared
@@ -157,21 +202,35 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
                     .map(|ts| ts.elapsed() < Duration::from_millis(250))
                     .unwrap_or(false);
                 if !recent_set {
-                    if let Some((sl, _, sr, _)) = win32::window_rect(self_hwnd) {
+                    if let Some((sl, st, sr, sb)) = win32::window_rect(self_hwnd) {
                         let scale = win32::window_dpi_scale(self_hwnd);
-                        let cur_w_logical =
-                            (((sr - sl) as f64) / scale).round() as i32 - EDGE_OVERHANG;
-                        if (MIN_EXPANDED_WIDTH..=MAX_EXPANDED_WIDTH).contains(&cur_w_logical) {
-                            let prev = shared.expanded_width.swap(cur_w_logical, Ordering::Relaxed);
-                            if prev != cur_w_logical {
-                                pending_width = Some((cur_w_logical, Instant::now()));
+                        if mode.is_horizontal() {
+                            let cur_h_logical = (((sb - st) as f64) / scale).round() as i32;
+                            if (MIN_EXPANDED_HEIGHT..=MAX_EXPANDED_HEIGHT).contains(&cur_h_logical) {
+                                let prev = shared.expanded_height.swap(cur_h_logical, Ordering::Relaxed);
+                                if prev != cur_h_logical {
+                                    pending_height = Some((cur_h_logical, Instant::now()));
+                                }
+                            }
+                        } else {
+                            let oh = if shared.has_edge_overhang.load(Ordering::Relaxed) {
+                                EDGE_OVERHANG
+                            } else {
+                                0
+                            };
+                            let cur_w_logical = (((sr - sl) as f64) / scale).round() as i32 - oh;
+                            if (MIN_EXPANDED_WIDTH..=MAX_EXPANDED_WIDTH).contains(&cur_w_logical) {
+                                let prev = shared.expanded_width.swap(cur_w_logical, Ordering::Relaxed);
+                                if prev != cur_w_logical {
+                                    pending_width = Some((cur_w_logical, Instant::now()));
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Debounced persistence of user-resized docked panel width.
+            // Debounced persistence of user-resized docked panel width/height.
             if let Some((w, at)) = pending_width {
                 if w != persisted_width && at.elapsed() >= Duration::from_millis(450) {
                     persisted_width = w;
@@ -184,6 +243,20 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
                     });
                 } else if w == persisted_width {
                     pending_width = None;
+                }
+            }
+            if let Some((h, at)) = pending_height {
+                if h != persisted_height && at.elapsed() >= Duration::from_millis(450) {
+                    persisted_height = h;
+                    pending_height = None;
+                    handle.update(move |s: &mut AppState, _| {
+                        if s.config.expanded_height != h {
+                            s.config.expanded_height = h;
+                            s.save_config();
+                        }
+                    });
+                } else if h == persisted_height {
+                    pending_height = None;
                 }
             }
 
@@ -218,12 +291,40 @@ fn start_dock_watcher(shared: Arc<SharedRuntime>, handle: AppHandle<AppState>) {
 
             let anim_cur = animator.step(shared.collapsed.load(Ordering::Relaxed));
             let exp_w = shared.expanded_width.load(Ordering::Relaxed);
-            if let Some(ppro_rect) = win32::extended_window_rect(ppro_hwnd) {
-                let scale = win32::window_dpi_scale(ppro_hwnd);
-                let mon_rect = win32::monitor_rect(ppro_hwnd);
-                if let Some((rect, vis_rect, edge_flush)) =
-                    compute_dock_rect_with_monitor(ppro_rect, mon_rect, scale, mode, exp_w, anim_cur)
-                {
+            let exp_h = shared.expanded_height.load(Ordering::Relaxed);
+            let (host_rect_opt, scale, mon_rect, using_app_rect) = if let Some(t_hwnd) = target_hwnd
+            {
+                if win32::is_minimized(t_hwnd) {
+                    (
+                        win32::monitor_rect(self_hwnd),
+                        win32::window_dpi_scale(self_hwnd),
+                        win32::monitor_rect(self_hwnd),
+                        false,
+                    )
+                } else {
+                    (
+                        win32::extended_window_rect(t_hwnd),
+                        win32::window_dpi_scale(t_hwnd),
+                        win32::monitor_rect(t_hwnd),
+                        true,
+                    )
+                }
+            } else {
+                let m = win32::monitor_rect(self_hwnd);
+                (m, win32::window_dpi_scale(self_hwnd), m, false)
+            };
+
+            if let Some(host_rect) = host_rect_opt {
+                if let Some((rect, vis_rect, edge_flush)) = compute_dock_rect_4edge(
+                    host_rect,
+                    mon_rect,
+                    scale,
+                    mode,
+                    exp_w,
+                    exp_h,
+                    anim_cur,
+                    using_app_rect && has_target_app,
+                ) {
                     if shared.has_edge_overhang.swap(edge_flush, Ordering::Relaxed) != edge_flush {
                         handle.wake();
                     }
@@ -309,7 +410,30 @@ fn setup(s: &mut AppState, waker: rune::Waker) {
     }
 
     if let Some(handle) = s.app_handle.clone() {
-        start_dock_watcher(s.shared.clone(), handle);
+        start_dock_watcher(s.shared.clone(), handle.clone());
+
+        let hk_handle = handle;
+        let mgr = crate::platform::hotkeys::HotkeyManager::start(
+            s.config.global_shortcuts_map(),
+            move |ev| match ev {
+                crate::platform::hotkeys::HotkeyEvent::Triggered(action) => {
+                    hk_handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                        s.trigger_shortcut_action(action, Some(tx));
+                    });
+                }
+                crate::platform::hotkeys::HotkeyEvent::RegisterFailed { action, chord } => {
+                    let msg = format!(
+                        "Could not register {} for {}",
+                        crate::config::hotkey_label(&chord),
+                        action.label()
+                    );
+                    hk_handle.update(move |s: &mut AppState, _| {
+                        s.show_toast(msg, true);
+                    });
+                }
+            },
+        );
+        s.hotkey_manager = Some(Arc::new(mgr));
     }
 
     // Auto-update an already-installed Bridge if its version does not match PPSidecar.
@@ -320,7 +444,7 @@ fn setup(s: &mut AppState, waker: rune::Waker) {
                 s.bridge_version = crate::platform::bridge::installed_bridge_version();
                 s.show_toast(
                     format!(
-                        "Bridge auto-updated to v{} — restart host app",
+                        "Bridge auto-updated to v{} - restart host app",
                         crate::platform::bridge::BRIDGE_VERSION
                     ),
                     false,
@@ -701,17 +825,12 @@ fn main() {
         ..AppSpec::new("PPSidecar", (initial_width, 760.0), || unreachable!(), ui::view)
     };
 
-    let hotkey_static: &'static str = Box::leak(cfg.global_hotkey.clone().into_boxed_str());
-
     let app = App::new(spec)
         .window_options(win_opts)
         .titlebar(Titlebar::new(38.0))
         .font_smoothing(FontSmoothing::WindfoilChromium)
         .color_scheme(ColorScheme::Dark)
         .keep_running()
-        .global_shortcut(hotkey_static, |s: &mut AppState, _| {
-            s.toggle_window_visibility();
-        })
         .on_close_request(|s: &mut AppState, tx: &mut Tx| {
             if !s.shared.exiting.load(Ordering::Relaxed) && s.config.hide_to_tray {
                 s.sync_webview(false);

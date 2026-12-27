@@ -2,11 +2,15 @@ use crate::config::DockMode;
 use std::time::{Duration, Instant};
 
 pub const STRIP_WIDTH: i32 = 42;
+pub const STRIP_HEIGHT: i32 = 42;
 pub const EDGE_OVERHANG: i32 = 12;
 pub const SLIDE_ANIM_MS: f64 = 240.0;
 pub const DEFAULT_EXPANDED_WIDTH: i32 = 460;
 pub const MIN_EXPANDED_WIDTH: i32 = 360;
 pub const MAX_EXPANDED_WIDTH: i32 = 820;
+pub const DEFAULT_EXPANDED_HEIGHT: i32 = 300;
+pub const MIN_EXPANDED_HEIGHT: i32 = 220;
+pub const MAX_EXPANDED_HEIGHT: i32 = 640;
 
 #[derive(Debug, Default)]
 pub struct DockRuntime {
@@ -24,10 +28,108 @@ pub fn ease_out_cubic(t: f64) -> f64 {
 
 pub type RectTuple = (i32, i32, i32, i32);
 
-/// Computes `(window_rect_xywh, visible_rect_ltrb, has_edge_overhang)` in physical desktop pixels.
-/// Only applies `EDGE_OVERHANG` when the host window is flush against the monitor edge so floating
-/// windows never show an empty edge gap. When fully collapsed, shrinks the window to the strip
-/// width so it never bleeds into empty desktop space or adjacent monitors.
+/// Computes `(window_rect_xywh, visible_rect_ltrb, has_edge_overhang)` in physical desktop pixels
+/// for all 4 dock edges (`Left`, `Right`, `Top`, `Bottom`).
+/// `has_target_app` controls whether a 34px titlebar inset is reserved on Left/Right docking.
+pub fn compute_dock_rect_4edge(
+    host_rect: RectTuple,
+    monitor_rect: Option<RectTuple>,
+    scale: f64,
+    mode: DockMode,
+    logical_expanded_width: i32,
+    logical_expanded_height: i32,
+    expand_progress: f64,
+    has_target_app: bool,
+) -> Option<(RectTuple, RectTuple, bool)> {
+    if mode == DockMode::Off {
+        return None;
+    }
+    let (l, t, r, b) = host_rect;
+    let p = expand_progress.clamp(0.0, 1.0);
+
+    match mode {
+        DockMode::Left | DockMode::Right => {
+            let top_inset = if has_target_app {
+                (34.0 * scale).round() as i32
+            } else {
+                0
+            };
+            let min_h = (260.0 * scale).round() as i32;
+            let strip_px = ((STRIP_WIDTH as f64) * scale).round() as i32;
+            let margin_px = (80.0 * scale).round() as i32;
+            let exp_px = ((logical_expanded_width as f64) * scale).round() as i32;
+
+            let edge_flush = match (mode, monitor_rect) {
+                (DockMode::Right, Some((_, _, mr, _))) => (mr - r).abs() <= 8,
+                (DockMode::Left, Some((ml, _, _, _))) => (l - ml).abs() <= 8,
+                _ => false,
+            };
+            let overhang_px = if edge_flush {
+                ((EDGE_OVERHANG as f64) * scale).round() as i32
+            } else {
+                0
+            };
+
+            let y = t + top_inset;
+            let h = (b - y).max(min_h);
+            let max_vis_w = (r - l - margin_px).max(strip_px);
+            let full_vis_w = exp_px.min(max_vis_w);
+
+            let cur_vis_w = (strip_px as f64 + (full_vis_w - strip_px) as f64 * p).round() as i32;
+            let win_w = if p <= 0.001 {
+                strip_px + overhang_px
+            } else {
+                full_vis_w + overhang_px
+            };
+
+            let (x, vis_l, vis_r) = if mode == DockMode::Left {
+                let wx = l + cur_vis_w - win_w;
+                (wx, l, l + cur_vis_w)
+            } else {
+                let wx = r - cur_vis_w;
+                (wx, r - cur_vis_w, r)
+            };
+
+            Some(((x, y, win_w, h), (vis_l, y, vis_r, y + h), edge_flush))
+        }
+        DockMode::Top | DockMode::Bottom => {
+            let top_inset = if has_target_app && mode == DockMode::Top {
+                (34.0 * scale).round() as i32
+            } else {
+                0
+            };
+            let min_w = (320.0 * scale).round() as i32;
+            let strip_px = ((STRIP_HEIGHT as f64) * scale).round() as i32;
+            let margin_px = (80.0 * scale).round() as i32;
+            let exp_px = ((logical_expanded_height as f64) * scale).round() as i32;
+
+            let avail_t = t + top_inset;
+            let w = (r - l).max(min_w);
+            let max_vis_h = (b - avail_t - margin_px).max(strip_px);
+            let full_vis_h = exp_px.min(max_vis_h);
+
+            let cur_vis_h = (strip_px as f64 + (full_vis_h - strip_px) as f64 * p).round() as i32;
+            let win_h = if p <= 0.001 {
+                strip_px
+            } else {
+                full_vis_h
+            };
+
+            let (y, vis_t, vis_b) = if mode == DockMode::Top {
+                (avail_t, avail_t, avail_t + cur_vis_h)
+            } else {
+                let wy = b - cur_vis_h;
+                (wy, wy, b)
+            };
+
+            Some(((l, y, w, win_h), (l, vis_t, l + w, vis_b), false))
+        }
+        DockMode::Off => None,
+    }
+}
+
+/// Backward-compatible helper assuming a target app window is docked.
+#[allow(dead_code)]
 pub fn compute_dock_rect_with_monitor(
     ppro_rect: RectTuple,
     monitor_rect: Option<RectTuple>,
@@ -36,49 +138,16 @@ pub fn compute_dock_rect_with_monitor(
     logical_expanded_width: i32,
     expand_progress: f64,
 ) -> Option<(RectTuple, RectTuple, bool)> {
-    if mode == DockMode::Off {
-        return None;
-    }
-    let (l, t, r, b) = ppro_rect;
-    let top_inset = (34.0 * scale).round() as i32;
-    let min_h = (260.0 * scale).round() as i32;
-    let strip_px = ((STRIP_WIDTH as f64) * scale).round() as i32;
-    let margin_px = (80.0 * scale).round() as i32;
-    let exp_px = ((logical_expanded_width as f64) * scale).round() as i32;
-
-    let edge_flush = match (mode, monitor_rect) {
-        (DockMode::Right, Some((_, _, mr, _))) => (mr - r).abs() <= 8,
-        (DockMode::Left, Some((ml, _, _, _))) => (l - ml).abs() <= 8,
-        _ => false,
-    };
-    let overhang_px = if edge_flush {
-        ((EDGE_OVERHANG as f64) * scale).round() as i32
-    } else {
-        0
-    };
-
-    let y = t + top_inset;
-    let h = (b - y).max(min_h);
-    let max_vis_w = (r - l - margin_px).max(strip_px);
-    let full_vis_w = exp_px.min(max_vis_w);
-
-    let p = expand_progress.clamp(0.0, 1.0);
-    let cur_vis_w = (strip_px as f64 + (full_vis_w - strip_px) as f64 * p).round() as i32;
-    let win_w = if p <= 0.001 {
-        strip_px + overhang_px
-    } else {
-        full_vis_w + overhang_px
-    };
-
-    let (x, vis_l, vis_r) = if mode == DockMode::Left {
-        let wx = l + cur_vis_w - win_w;
-        (wx, l, l + cur_vis_w)
-    } else {
-        let wx = r - cur_vis_w;
-        (wx, r - cur_vis_w, r)
-    };
-
-    Some(((x, y, win_w, h), (vis_l, y, vis_r, y + h), edge_flush))
+    compute_dock_rect_4edge(
+        ppro_rect,
+        monitor_rect,
+        scale,
+        mode,
+        logical_expanded_width,
+        DEFAULT_EXPANDED_HEIGHT,
+        expand_progress,
+        true,
+    )
 }
 
 #[cfg(test)]
@@ -209,6 +278,41 @@ mod tests {
                 .unwrap();
         assert!(!flush_fc);
         assert_eq!(win_fc.2, STRIP_WIDTH);
+    }
+
+    #[test]
+    fn computes_top_bottom_and_standalone_monitor_dock_rects() {
+        let mon = (0, 0, 1920, 1032);
+        // Standalone Right dock spans full work-area height (no 34px titlebar inset)
+        let (win_sr, vis_sr, flush_sr) =
+            compute_dock_rect_4edge(mon, Some(mon), 1.0, DockMode::Right, 460, 300, 1.0, false)
+                .unwrap();
+        assert!(flush_sr);
+        assert_eq!(win_sr.1, 0);
+        assert_eq!(win_sr.3, 1032);
+        assert_eq!(vis_sr, (1920 - 460, 0, 1920, 1032));
+
+        // Standalone Top dock spans full width at y=0
+        let (win_t, vis_t, flush_t) =
+            compute_dock_rect_4edge(mon, Some(mon), 1.0, DockMode::Top, 460, 300, 1.0, false)
+                .unwrap();
+        assert!(!flush_t);
+        assert_eq!(win_t, (0, 0, 1920, 300));
+        assert_eq!(vis_t, (0, 0, 1920, 300));
+
+        // Standalone Top collapsed shrinks to STRIP_HEIGHT
+        let (win_tc, vis_tc, _) =
+            compute_dock_rect_4edge(mon, Some(mon), 1.0, DockMode::Top, 460, 300, 0.0, false)
+                .unwrap();
+        assert_eq!(win_tc, (0, 0, 1920, STRIP_HEIGHT));
+        assert_eq!(vis_tc, (0, 0, 1920, STRIP_HEIGHT));
+
+        // Standalone Bottom dock anchors to bottom edge of work area
+        let (win_b, vis_b, _) =
+            compute_dock_rect_4edge(mon, Some(mon), 1.0, DockMode::Bottom, 460, 300, 1.0, false)
+                .unwrap();
+        assert_eq!(win_b, (0, 1032 - 300, 1920, 300));
+        assert_eq!(vis_b, (0, 1032 - 300, 1920, 1032));
     }
 
     #[test]

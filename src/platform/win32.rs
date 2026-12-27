@@ -291,6 +291,480 @@ mod imp {
         unsafe { IsIconic(hwnd) != 0 }
     }
 
+    #[derive(Debug, Clone)]
+    pub struct TargetAppMatch {
+        pub name: String,
+        #[allow(dead_code)]
+        pub exe: String,
+        pub hwnd: *mut c_void,
+    }
+
+    struct TargetSearch<'a> {
+        targets: &'a [crate::config::TargetApp],
+        hwnd: *mut c_void,
+        name: String,
+        exe: String,
+        area: i64,
+    }
+
+    extern "system" fn enum_target_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let st = &mut *(lparam as *mut TargetSearch<'_>);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == GetCurrentProcessId() {
+                return 1;
+            }
+            if let Some(exe) = exe_name_for_pid(pid) {
+                let matched = st
+                    .targets
+                    .iter()
+                    .find(|t| t.enabled && t.matches_exe(&exe));
+                if let Some(app) = matched {
+                    let mut r = Rect::default();
+                    if GetWindowRect(hwnd, &mut r) != 0 {
+                        let w = (r.right - r.left).max(0) as i64;
+                        let h = (r.bottom - r.top).max(0) as i64;
+                        let minimized = IsIconic(hwnd) != 0;
+                        if !minimized {
+                            if w < app.min_width as i64 || h < app.min_height as i64 {
+                                return 1;
+                            }
+                            if !app.ignore_titles.is_empty() {
+                                let title_low = window_title(hwnd).to_lowercase();
+                                if app
+                                    .ignore_titles
+                                    .iter()
+                                    .any(|ign| !ign.is_empty() && title_low.contains(&ign.to_lowercase()))
+                                {
+                                    return 1;
+                                }
+                                if let Some((ml, _, mr, _)) = monitor_rect(hwnd) {
+                                    let mon_w = (mr - ml).max(1) as i64;
+                                    if w * 10 < mon_w * 7 {
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                        let area = if minimized { 1 } else { w * h };
+                        if area > st.area {
+                            st.area = area;
+                            st.hwnd = hwnd;
+                            st.name = app.name.clone();
+                            st.exe = exe;
+                        }
+                    }
+                }
+            }
+            1
+        }
+    }
+
+    pub fn find_target_window(targets: &[crate::config::TargetApp]) -> Option<TargetAppMatch> {
+        if targets.is_empty() {
+            return None;
+        }
+        let mut st = TargetSearch {
+            targets,
+            hwnd: std::ptr::null_mut(),
+            name: String::new(),
+            exe: String::new(),
+            area: 0,
+        };
+        unsafe {
+            EnumWindows(enum_target_cb, (&mut st as *mut TargetSearch<'_>) as isize);
+        }
+        if st.hwnd.is_null() {
+            None
+        } else {
+            Some(TargetAppMatch {
+                name: st.name,
+                exe: st.exe,
+                hwnd: st.hwnd,
+            })
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct RunningApp {
+        pub name: String,
+        pub exe: String,
+        pub title: String,
+        pub exe_path: String,
+    }
+
+    struct RunningCollector {
+        self_pid: u32,
+        seen: std::collections::HashSet<String>,
+        items: Vec<RunningApp>,
+    }
+
+    fn exe_path_and_name_for_pid(pid: u32) -> Option<(String, String)> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 520];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(handle);
+            if ok == 0 || len == 0 {
+                return None;
+            }
+            let full = OsString::from_wide(&buf[..len as usize])
+                .to_string_lossy()
+                .to_string();
+            let exe = full.rsplit(['\\', '/']).next()?.to_string();
+            Some((full, exe))
+        }
+    }
+
+    extern "system" fn enum_running_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let title = window_title(hwnd);
+            if title.trim().is_empty() {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let col = &mut *(lparam as *mut RunningCollector);
+            if pid == col.self_pid || pid == 0 {
+                return 1;
+            }
+            if let Some((full_path, exe)) = exe_path_and_name_for_pid(pid) {
+                let exe_low = exe.to_lowercase();
+                if matches!(
+                    exe_low.as_str(),
+                    "textinputhost.exe"
+                        | "shellexperiencehost.exe"
+                        | "searchhost.exe"
+                        | "startmenuexperiencehost.exe"
+                        | "applicationframehost.exe"
+                        | "ppsidecar.exe"
+                ) {
+                    return 1;
+                }
+                if col.seen.insert(exe_low) {
+                    let friendly = exe
+                        .strip_suffix(".exe")
+                        .or_else(|| exe.strip_suffix(".EXE"))
+                        .unwrap_or(&exe)
+                        .to_string();
+                    col.items.push(RunningApp {
+                        name: friendly,
+                        exe,
+                        title,
+                        exe_path: full_path,
+                    });
+                }
+            }
+            1
+        }
+    }
+
+    pub fn list_running_apps() -> Vec<RunningApp> {
+        let mut col = RunningCollector {
+            self_pid: unsafe { GetCurrentProcessId() },
+            seen: std::collections::HashSet::new(),
+            items: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(enum_running_cb, (&mut col as *mut RunningCollector) as isize);
+        }
+        col.items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        col.items
+    }
+
+    pub fn resolve_exe_path(
+        exe_or_path: &str,
+        running: &[RunningApp],
+    ) -> Option<std::path::PathBuf> {
+        let trimmed = exe_or_path.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let direct = std::path::Path::new(trimmed);
+        if direct.is_file() {
+            return Some(direct.to_path_buf());
+        }
+        let exe_name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+        if let Some(r) = running
+            .iter()
+            .find(|r| r.exe.eq_ignore_ascii_case(exe_name) && !r.exe_path.is_empty())
+        {
+            let p = std::path::PathBuf::from(&r.exe_path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        // Check Windows App Paths registry (HKLM and HKCU)
+        {
+            use windows::Win32::System::Registry::{
+                HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE,
+                RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+            };
+            use windows::core::PCWSTR;
+            let sub: Vec<u16> = format!(
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe_name}\0"
+            )
+            .encode_utf16()
+            .collect();
+            for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+                let mut hkey = HKEY::default();
+                let open_ok = unsafe {
+                    RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), Some(0), KEY_READ, &mut hkey)
+                };
+                if open_ok.is_ok() {
+                    let mut buf = vec![0u16; 520];
+                    let mut cb = (buf.len() * 2) as u32;
+                    let mut ty = REG_VALUE_TYPE::default();
+                    let q_ok = unsafe {
+                        RegQueryValueExW(
+                            hkey,
+                            PCWSTR::null(),
+                            None,
+                            Some(&mut ty),
+                            Some(buf.as_mut_ptr() as *mut u8),
+                            Some(&mut cb),
+                        )
+                    };
+                    let _ = unsafe { RegCloseKey(hkey) };
+                    if q_ok.is_ok() && cb >= 2 {
+                        let chars = (cb as usize / 2).min(buf.len());
+                        let val = String::from_utf16_lossy(&buf[..chars])
+                            .trim_end_matches('\0')
+                            .trim()
+                            .trim_matches('"')
+                            .to_string();
+                        let p = std::path::PathBuf::from(&val);
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        // Check PATH
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join(exe_name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        // Common video-editor install locations
+        let pf = std::env::var_os("ProgramFiles")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files"));
+        if exe_name.eq_ignore_ascii_case("Resolve.exe") {
+            let cand = pf.join("Blackmagic Design").join("DaVinci Resolve").join("Resolve.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if exe_name.eq_ignore_ascii_case("Adobe Premiere Pro.exe")
+            || exe_name.eq_ignore_ascii_case("AfterFX.exe")
+        {
+            let adobe = pf.join("Adobe");
+            if let Ok(entries) = std::fs::read_dir(&adobe) {
+                for ent in entries.flatten() {
+                    let p1 = ent.path().join(exe_name);
+                    if p1.is_file() {
+                        return Some(p1);
+                    }
+                    let p2 = ent.path().join("Support Files").join(exe_name);
+                    if p2.is_file() {
+                        return Some(p2);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn extract_exe_icon_png(
+        exe_or_path: &str,
+        running: &[RunningApp],
+    ) -> Option<Vec<u8>> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct IconInfo {
+            f_icon: i32,
+            x_hotspot: u32,
+            y_hotspot: u32,
+            hbm_mask: *mut c_void,
+            hbm_color: *mut c_void,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct Bitmap {
+            bm_type: i32,
+            bm_width: i32,
+            bm_height: i32,
+            bm_width_bytes: i32,
+            bm_planes: u16,
+            bm_bits_pixel: u16,
+            bm_bits: *mut c_void,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct BitmapInfoHeader {
+            bi_size: u32,
+            bi_width: i32,
+            bi_height: i32,
+            bi_planes: u16,
+            bi_bit_count: u16,
+            bi_compression: u32,
+            bi_size_image: u32,
+            bi_x_pels_per_meter: i32,
+            bi_y_pels_per_meter: i32,
+            bi_clr_used: u32,
+            bi_clr_important: u32,
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ExtractIconExW(
+                lpsz_file: *const u16,
+                n_icon_index: i32,
+                phicon_large: *mut *mut c_void,
+                phicon_small: *mut *mut c_void,
+                n_icons: u32,
+            ) -> u32;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetIconInfo(hicon: *mut c_void, piconinfo: *mut IconInfo) -> i32;
+            fn DestroyIcon(hicon: *mut c_void) -> i32;
+            fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+            fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn GetObjectW(h: *mut c_void, c: i32, pv: *mut c_void) -> i32;
+            fn GetDIBits(
+                hdc: *mut c_void,
+                hbm: *mut c_void,
+                start: u32,
+                c_lines: u32,
+                lpv_bits: *mut c_void,
+                lpbmi: *mut BitmapInfoHeader,
+                usage: u32,
+            ) -> i32;
+            fn DeleteObject(ho: *mut c_void) -> i32;
+        }
+
+        let resolved = resolve_exe_path(exe_or_path, running)?;
+        let wide: Vec<u16> = resolved
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let mut hicon: *mut c_void = std::ptr::null_mut();
+            let count = ExtractIconExW(wide.as_ptr(), 0, &mut hicon, std::ptr::null_mut(), 1);
+            if count == 0 || hicon.is_null() {
+                return None;
+            }
+            let mut ii = IconInfo::default();
+            if GetIconInfo(hicon, &mut ii) == 0 {
+                DestroyIcon(hicon);
+                return None;
+            }
+            let hbm = if !ii.hbm_color.is_null() {
+                ii.hbm_color
+            } else {
+                ii.hbm_mask
+            };
+            let mut bmp = Bitmap::default();
+            let got = if !hbm.is_null() {
+                GetObjectW(
+                    hbm,
+                    std::mem::size_of::<Bitmap>() as i32,
+                    (&mut bmp as *mut Bitmap) as *mut c_void,
+                )
+            } else {
+                0
+            };
+            let w = bmp.bm_width.clamp(0, 256) as usize;
+            let h = bmp.bm_height.clamp(0, 256) as usize;
+            let mut rgba_out: Option<Vec<u8>> = None;
+            if got > 0 && w > 0 && h > 0 && !ii.hbm_color.is_null() {
+                let mut bmi = BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: w as i32,
+                    bi_height: -(h as i32), // top-down
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0, // BI_RGB
+                    ..Default::default()
+                };
+                let mut bgra = vec![0u8; w * h * 4];
+                let hdc = GetDC(std::ptr::null_mut());
+                let lines = GetDIBits(
+                    hdc,
+                    ii.hbm_color,
+                    0,
+                    h as u32,
+                    bgra.as_mut_ptr() as *mut c_void,
+                    &mut bmi,
+                    0, // DIB_RGB_COLORS
+                );
+                if !hdc.is_null() {
+                    ReleaseDC(std::ptr::null_mut(), hdc);
+                }
+                if lines > 0 {
+                    let mut has_alpha = false;
+                    for px in bgra.chunks_exact_mut(4) {
+                        px.swap(0, 2); // BGRA -> RGBA
+                        if px[3] != 0 {
+                            has_alpha = true;
+                        }
+                    }
+                    if !has_alpha {
+                        for px in bgra.chunks_exact_mut(4) {
+                            px[3] = 255;
+                        }
+                    }
+                    let mut png_bytes = Vec::new();
+                    let ok = {
+                        let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
+                        enc.set_color(png::ColorType::Rgba);
+                        enc.set_depth(png::BitDepth::Eight);
+                        if let Ok(mut writer) = enc.write_header() {
+                            writer.write_image_data(&bgra).is_ok()
+                        } else {
+                            false
+                        }
+                    };
+                    if ok {
+                        rgba_out = Some(png_bytes);
+                    }
+                }
+            }
+            if !ii.hbm_color.is_null() {
+                DeleteObject(ii.hbm_color);
+            }
+            if !ii.hbm_mask.is_null() {
+                DeleteObject(ii.hbm_mask);
+            }
+            DestroyIcon(hicon);
+            rgba_out
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum HostApp {
         PremierePro,
@@ -299,6 +773,7 @@ mod imp {
     }
 
     impl HostApp {
+        #[allow(dead_code)]
         pub fn label(self) -> &'static str {
             match self {
                 Self::PremierePro => "Premiere Pro",
@@ -940,6 +1415,51 @@ mod imp {
         fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
     }
 
+    pub fn pick_exe_file(owner_hwnd: Option<*mut c_void>) -> Option<std::path::PathBuf> {
+        const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+        let mut file_buf = vec![0u16; 1024];
+        let mut filter: Vec<u16> = "Applications (*.exe)\0*.exe\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title = to_wide_null("Select application executable");
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: owner_hwnd.unwrap_or(std::ptr::null_mut()),
+            h_instance: std::ptr::null_mut(),
+            lpstr_filter: filter.as_mut_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: std::ptr::null(),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null_mut(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+            return None;
+        }
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        if end == 0 {
+            return None;
+        }
+        Some(std::path::PathBuf::from(OsString::from_wide(&file_buf[..end])))
+    }
+
     pub fn pick_cookies_txt_file(owner_hwnd: Option<*mut c_void>) -> Option<std::path::PathBuf> {
         const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
         const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
@@ -1100,6 +1620,63 @@ mod imp {
             let dir = std::path::PathBuf::from(&parts[0]);
             parts[1..].iter().map(|f| dir.join(f)).collect()
         }
+    }
+
+    #[repr(C)]
+    struct BrowseInfoW {
+        hwnd_owner: *mut c_void,
+        pidl_root: *mut c_void,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: u32,
+        lpfn: *mut c_void,
+        l_param: isize,
+        i_image: i32,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHBrowseForFolderW(lpbi: *mut BrowseInfoW) -> *mut c_void;
+        fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    pub fn pick_folder(owner_hwnd: Option<*mut c_void>, title: &str) -> Option<std::path::PathBuf> {
+        const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+        const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
+        const BIF_NONEWFOLDERBUTTON: u32 = 0x0200;
+
+        let mut display = vec![0u16; 260];
+        let title_w = to_wide_null(title);
+        let mut bi = BrowseInfoW {
+            hwnd_owner: owner_hwnd.unwrap_or(std::ptr::null_mut()),
+            pidl_root: std::ptr::null_mut(),
+            psz_display_name: display.as_mut_ptr(),
+            lpsz_title: title_w.as_ptr(),
+            ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON,
+            lpfn: std::ptr::null_mut(),
+            l_param: 0,
+            i_image: 0,
+        };
+        let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path_buf = vec![0u16; 1024];
+        let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
+        unsafe { CoTaskMemFree(pidl) };
+        if ok == 0 {
+            return None;
+        }
+        let end = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+        if end == 0 {
+            return None;
+        }
+        Some(std::path::PathBuf::from(OsString::from_wide(&path_buf[..end])))
     }
 
     pub fn install_user_font(src: &std::path::Path, display_name: &str) -> Result<(), String> {
@@ -1469,8 +2046,27 @@ mod imp {
         DaVinciResolve,
     }
     impl HostApp {
+        #[allow(dead_code)]
         pub fn label(self) -> &'static str { "Premiere Pro" }
     }
+    #[derive(Debug, Clone)]
+    pub struct TargetAppMatch {
+        pub name: String,
+        #[allow(dead_code)]
+        pub exe: String,
+        pub hwnd: *mut c_void,
+    }
+    #[derive(Debug, Clone)]
+    pub struct RunningApp {
+        pub name: String,
+        pub exe: String,
+        pub title: String,
+        pub exe_path: String,
+    }
+    pub fn find_target_window(_: &[crate::config::TargetApp]) -> Option<TargetAppMatch> { None }
+    pub fn list_running_apps() -> Vec<RunningApp> { Vec::new() }
+    pub fn extract_exe_icon_png(_: &str, _: &[RunningApp]) -> Option<Vec<u8>> { None }
+    pub fn pick_exe_file(_: Option<*mut c_void>) -> Option<std::path::PathBuf> { None }
     pub fn find_host_window() -> Option<(HostApp, *mut c_void)> { None }
     pub fn find_premiere_window() -> Option<*mut c_void> { None }
     pub fn is_any_host_installed() -> bool { false }
@@ -1489,6 +2085,7 @@ mod imp {
     pub fn pick_cookies_txt_file(_: Option<*mut c_void>) -> Option<std::path::PathBuf> { None }
     pub fn pick_image_file(_: Option<*mut c_void>) -> Option<std::path::PathBuf> { None }
     pub fn pick_video_files(_: Option<*mut c_void>) -> Vec<std::path::PathBuf> { Vec::new() }
+    pub fn pick_folder(_: Option<*mut c_void>, _: &str) -> Option<std::path::PathBuf> { None }
     pub fn install_user_font(_: &std::path::Path, _: &str) -> Result<(), String> {
         Err("Windows only".into())
     }

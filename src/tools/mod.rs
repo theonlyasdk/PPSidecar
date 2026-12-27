@@ -1,7 +1,9 @@
 pub mod audio_player;
 pub mod fonts;
+pub mod python_env;
 pub mod removebg;
 pub mod sfx;
 pub mod updater;
 pub mod video_convert;
 pub mod ytdlp;
+pub mod ytdlp_browsers;

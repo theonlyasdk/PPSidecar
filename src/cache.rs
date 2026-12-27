@@ -139,12 +139,27 @@ pub fn app_data_root(override_root: Option<&str>) -> PathBuf {
     std::env::temp_dir().join("ASDK").join("PPSidecar")
 }
 
+/// Shared ASDK directory for runtimes and external sub-programs.
+pub fn shared_dir() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("ASDK").join("Shared");
+    }
+    std::env::temp_dir().join("ASDK").join("Shared")
+}
+
 /// Shared directory for external sub-programs (e.g. `yt-dlp`, `ffmpeg`, `ffprobe`, `deno`).
 pub fn shared_bin_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local).join("ASDK").join("Shared").join("bin");
-    }
-    std::env::temp_dir().join("ASDK").join("Shared").join("bin")
+    shared_dir().join("bin")
+}
+
+/// Shared directory for autonomous managed Python installation (e.g. Python 3.12 embeddable).
+pub fn shared_python_dir() -> PathBuf {
+    shared_dir().join("python")
+}
+
+/// Shared directory for isolated Python virtual environments (e.g. `rembg`).
+pub fn shared_venvs_dir() -> PathBuf {
+    shared_dir().join("venvs")
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 hex digest (lowercase, 64 chars).

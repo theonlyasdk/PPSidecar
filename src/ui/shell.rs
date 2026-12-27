@@ -1,5 +1,5 @@
 use crate::cache;
-use crate::config::{DockMode, PinnedTab};
+use crate::config::{DockMode, PinnedTab, ShortcutAction, SidebarPosition, TabBarPosition};
 use crate::state::{AppState, Route, SettingsTab};
 use crate::ui::components::{Paint, icon_glyph};
 use crate::ui::icons as ic;
@@ -176,9 +176,9 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
     let sidebar_btn = IconButton::new(&ic::PANEL_LEFT)
         .label("Toggle sidebar")
         .help(if s.sidebar_open {
-            "Hide sidebar and show pinned bar"
+            "Toggle sidebar: hide side rail and show tab bar"
         } else {
-            "Show sidebar and hide pinned bar"
+            "Toggle sidebar: show side rail and hide tab bar"
         })
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
@@ -188,6 +188,45 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
         })
         .build(k)
         .key("title-sidebar-btn");
+
+    let is_docked = s.config.dock_mode != DockMode::Off || s.config.dock_pinned;
+    let dock_edge = s.config.preferred_dock_mode();
+    let dock_ic = match dock_edge {
+        DockMode::Top => &ic::PANEL_TOP,
+        DockMode::Bottom => &ic::PANEL_BOTTOM,
+        DockMode::Left => &ic::PANEL_LEFT_CLOSE,
+        _ => &ic::PANEL_RIGHT_CLOSE,
+    };
+    let dock_sc = s.config.shortcut_for(ShortcutAction::ToggleDock);
+    let dock_sc_hint = if dock_sc.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", crate::config::hotkey_label(&dock_sc))
+    };
+    let dock_target = if s.premiere_open {
+        s.host_label.as_str()
+    } else {
+        "screen edge"
+    };
+    let dock_tip = if is_docked {
+        format!(
+            "Undock: exit docked mode and return to a normal window{dock_sc_hint}"
+        )
+    } else {
+        format!(
+            "Dock: stay docked to the {dock_target} ({}){dock_sc_hint}",
+            dock_edge.label()
+        )
+    };
+    let dock_btn = IconButton::new(dock_ic)
+        .label(if is_docked { "Undock window" } else { "Dock window" })
+        .help(dock_tip)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .pressed(is_docked)
+        .on_press(|s: &mut AppState| s.toggle_dock())
+        .build(k)
+        .key("win-dock");
 
     // Interactive OpenCode breadcrumbs with the user's adapted logo mark.
     let mut breadcrumb = row()
@@ -424,40 +463,7 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
             if s.config.always_on_top { k.c.text_base } else { k.c.icon_muted },
         ));
 
-    let mut right_actions = row().center_y().gap(2.0);
-    // Only show dock controls when a supported editing host is actively open.
-    if s.premiere_open {
-        let host = s.host_label;
-        let is_docked = s.config.dock_mode != DockMode::Off;
-        let dock_tip = if is_docked {
-            format!("Undock from {host} (disable docked sidebar)")
-        } else {
-            format!("Dock to {host} (Right)")
-        };
-        let dock_ic = match s.config.dock_mode {
-            DockMode::Left => &ic::PANEL_LEFT_CLOSE,
-            _ => &ic::PANEL_RIGHT_CLOSE,
-        };
-        let dock_btn = IconButton::new(dock_ic)
-            .label(if is_docked { "Undock from host" } else { "Dock to host" })
-            .help(dock_tip)
-            .variant(IconButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
-            .pressed(is_docked)
-            .on_press(|s: &mut AppState| {
-                let host = s.host_label;
-                if s.config.dock_mode == DockMode::Off {
-                    s.set_dock_mode(DockMode::Right);
-                    s.show_toast(format!("Docked to {host} (Right)"), false);
-                } else {
-                    s.set_dock_mode(DockMode::Off);
-                    s.show_toast(format!("Undocked from {host}"), false);
-                }
-            })
-            .build(k)
-            .key("win-dock");
-        right_actions = right_actions.child(dock_btn);
-    }
+    let right_actions = row().center_y().gap(2.0);
 
     let pad_right = if insets.trailing > 0.0 {
         insets.trailing + 4.0
@@ -490,6 +496,7 @@ pub fn titlebar(s: &AppState, p: Paint, insets: ChromeInsets, overlays: &mut Vec
                 .children(app_menu)
                 .child(pin_btn)
                 .child(sidebar_btn)
+                .child(dock_btn)
                 .child(breadcrumb),
         )
         .child(right_actions)
@@ -503,6 +510,11 @@ pub fn navbar(s: &AppState, p: Paint) -> El {
     let show_text = display.show_text();
     let slot_w = if show_text { 74.0 } else { 30.0 };
 
+    let tab_border = if s.config.tab_bar_position == TabBarPosition::Bottom {
+        [p.hair, 0.0, 0.0, 0.0]
+    } else {
+        [0.0, 0.0, p.hair, 0.0]
+    };
     let mut bar = row()
         .key("navbar")
         .w_full()
@@ -514,7 +526,7 @@ pub fn navbar(s: &AppState, p: Paint) -> El {
         .scroll_x_wheel(true)
         .scroll_edge_fade(12.0)
         .fill(k.c.bg_base)
-        .border_sides([0.0, 0.0, p.hair, 0.0], k.c.border_muted)
+        .border_sides(tab_border, k.c.border_muted)
         .on_secondary_press(|s: &mut AppState, pt, _| {
             s.open_overlay = None;
             s.pin_ctx_menu = Some((None, pt));
@@ -634,6 +646,11 @@ pub fn navbar(s: &AppState, p: Paint) -> El {
 pub fn left_rail(s: &AppState, p: Paint) -> El {
     let k = p.k;
 
+    let rail_border = if s.config.sidebar_position == SidebarPosition::Right {
+        [0.0, 0.0, 0.0, p.hair]
+    } else {
+        [0.0, p.hair, 0.0, 0.0]
+    };
     let mut rail = col()
         .key("left-rail")
         .w(LEFT_RAIL_W)
@@ -642,7 +659,7 @@ pub fn left_rail(s: &AppState, p: Paint) -> El {
         .py(8.0)
         .gap(2.0)
         .fill(k.c.bg_base)
-        .border_sides([0.0, p.hair, 0.0, 0.0], k.c.border_muted);
+        .border_sides(rail_border, k.c.border_muted);
 
     for tab in PinnedTab::ALL {
         let target = tab_route(tab);
@@ -931,14 +948,64 @@ pub fn pin_context_menu(s: &AppState, p: Paint, overlays: &mut Vec<El>) {
 
 pub fn collapsed_strip(s: &AppState, p: Paint, zoom: f32) -> El {
     let k = p.k;
-    let is_left = s.config.dock_mode == DockMode::Left;
+    let mode = s.config.dock_mode;
+    let host = s.host_label.as_str();
+
+    let undock_btn = IconButton::new(&ic::X)
+        .label("Disable docking")
+        .help(format!("Undock: detach from {host} and return to normal window"))
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut AppState| {
+            let host = s.host_label.clone();
+            s.config.dock_pinned = false;
+            s.shared
+                .dock_pinned
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            s.set_dock_mode(DockMode::Off);
+            s.show_toast(format!("Undocked from {host}"), false);
+        })
+        .build(k)
+        .key("strip-undock-btn");
+
+    if mode.is_horizontal() {
+        let is_top = mode == DockMode::Top;
+        let arrow = if is_top { &ic::CHEVRON_DOWN } else { &ic::CHEVRON_UP };
+        let strip_h = (crate::platform::docking::STRIP_HEIGHT as f32 / zoom.max(0.5)).max(34.0);
+        let border = if is_top {
+            [0.0, 0.0, p.hair, 0.0]
+        } else {
+            [p.hair, 0.0, 0.0, 0.0]
+        };
+        let strip_row = row()
+            .key("collapsed-strip")
+            .w_full()
+            .h(strip_h)
+            .px(14.0)
+            .center_y()
+            .justify_between()
+            .fill(k.c.bg_base)
+            .border_sides(border, k.c.border_muted)
+            .cursor(Cursor::Pointer)
+            .help("Expand: hover or click to expand PPSidecar")
+            .on_press(|s: &mut AppState| s.set_collapsed(false))
+            .child(icon_glyph(&ic::PPSIDECAR_LOGO, 16.0, k.c.icon_base))
+            .child(icon_glyph(arrow, 16.0, k.c.icon_muted))
+            .child(undock_btn);
+        let mut wrap = col().w_full().h_full().fill(k.c.bg_base);
+        if !is_top {
+            wrap = wrap.justify_end();
+        }
+        return wrap.child(strip_row);
+    }
+
+    let is_left = mode == DockMode::Left;
     let arrow = if is_left {
         &ic::CHEVRON_RIGHT
     } else {
         &ic::CHEVRON_LEFT
     };
     let strip_w = (crate::platform::docking::STRIP_WIDTH as f32 / zoom.max(0.5)).max(34.0);
-    let host = s.host_label;
 
     let mut strip_col = col()
         .key("collapsed-strip")
@@ -952,7 +1019,7 @@ pub fn collapsed_strip(s: &AppState, p: Paint, zoom: f32) -> El {
         .justify_between()
         .fill(k.c.bg_base)
         .cursor(Cursor::Pointer)
-        .help("Expand PPSidecar")
+        .help("Expand: hover or click to expand PPSidecar")
         .on_press(|s: &mut AppState| s.set_collapsed(false));
 
     if is_left {
@@ -960,19 +1027,6 @@ pub fn collapsed_strip(s: &AppState, p: Paint, zoom: f32) -> El {
     } else {
         strip_col = strip_col.border_sides([0.0, 0.0, 0.0, p.hair], k.c.border_muted);
     }
-
-    let undock_btn = IconButton::new(&ic::X)
-        .label("Disable docking")
-        .help(format!("Undock from {host}"))
-        .variant(IconButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(|s: &mut AppState| {
-            let host = s.host_label;
-            s.set_dock_mode(DockMode::Off);
-            s.show_toast(format!("Undocked from {host}"), false);
-        })
-        .build(k)
-        .key("strip-undock-btn");
 
     strip_col = strip_col
         .child(
@@ -1007,32 +1061,75 @@ pub fn toast_overlay(s: &AppState, p: Paint) -> Option<El> {
         (&ic::CHECK_CIRCLE_2, k.c.success.icon)
     };
     let elapsed = shown_at.elapsed().as_secs_f32();
+    let total_secs = if *is_err { 6.0 } else { 3.0 };
+    let fade_start = total_secs - 0.32;
     // 420ms cubic ease-out slide-up & fade-in; 320ms cubic ease-in fade-out & slide-down.
     let (alpha, y_offset) = if elapsed < 0.42 {
         let t = (elapsed / 0.42).clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - t).powi(3);
         (ease, (1.0 - ease) * 16.0)
-    } else if elapsed >= 2.68 {
-        let t = ((elapsed - 2.68) / 0.32).clamp(0.0, 1.0);
+    } else if elapsed >= fade_start {
+        let t = ((elapsed - fade_start) / 0.32).clamp(0.0, 1.0);
         let ease = t * t * t;
         ((1.0 - ease).max(0.0), ease * 10.0)
     } else {
         (1.0, 0.0)
     };
     let bottom_px = 14.0 - y_offset;
+    let err_actions = (*is_err).then(|| {
+        row()
+            .gap(2.0)
+            .center_y()
+            .child(
+                IconButton::new(&ic::COPY)
+                    .label("Copy error")
+                    .help("Copy full message")
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.copy_toast())
+                    .build(k)
+                    .key("toast-copy-btn"),
+            )
+            .child(
+                IconButton::new(&ic::X)
+                    .label("Dismiss")
+                    .help("Dismiss")
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.dismiss_toast())
+                    .build(k)
+                    .key("toast-close-btn"),
+            )
+    });
     Some(
         row()
             .key("toast")
             .pin(Some(14.0), None, Some(14.0), Some(bottom_px))
-            .h(32.0)
-            .px(12.0)
+            .min_h(32.0)
+            .pl(12.0)
+            .pr(if *is_err { 6.0 } else { 12.0 })
+            .py(6.0)
             .gap(8.0)
             .center_y()
             .radius(k.radius.md)
             .fill(k.c.layer_02)
             .border(p.hair, k.c.border_base)
             .opacity(alpha)
+            .hit()
+            .on_press(|_: &mut AppState| {})
             .child(icon_glyph(ic_ref, 14.0, ic_col))
-            .child(text(msg.clone()).font(p.caption()).color(k.c.text_base)),
+            .child(
+                el().grow(1.0)
+                    .min_w(0.0)
+                    .clip_x()
+                    .child(
+                        text(msg.clone())
+                            .font(p.caption())
+                            .color(k.c.text_base)
+                            .max_lines(2)
+                            .selectable(true),
+                    ),
+            )
+            .children(err_actions),
     )
 }

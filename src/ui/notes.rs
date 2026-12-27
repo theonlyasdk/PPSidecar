@@ -511,6 +511,7 @@ fn delete_confirm_dialog(s: &AppState, p: Paint, overlays: &mut Vec<El>) {
             Button::new("Cancel")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
+                .help("Cancel: keep this note and close the dialog")
                 .on_press(|s: &mut AppState| s.note_delete_confirm = None)
                 .build(k)
                 .key("note-del-cancel"),
@@ -520,6 +521,7 @@ fn delete_confirm_dialog(s: &AppState, p: Paint, overlays: &mut Vec<El>) {
                 .variant(ButtonVariant::Danger)
                 .icon(&ic::TRASH_2)
                 .control_size(ControlSize::Small)
+                .help("Delete: permanently remove this note")
                 .on_press(|s: &mut AppState| s.confirm_delete_note())
                 .build(k)
                 .key("note-del-confirm"),

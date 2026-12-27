@@ -85,24 +85,7 @@ pub struct RemoveBgResult {
 }
 
 pub fn detect_rembg_python() -> Option<String> {
-    let candidates = ["python", "py", "python3"];
-    for cmd in candidates {
-        let mut c = std::process::Command::new(cmd);
-        c.args(["-c", "import rembg, PIL"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000);
-        }
-        if let Ok(st) = c.status() {
-            if st.success() {
-                return Some(cmd.to_string());
-            }
-        }
-    }
-    None
+    crate::tools::python_env::detect_rembg_python().map(|info| info.exe)
 }
 
 pub fn output_path_for(input: &Path, override_root: Option<&str>) -> PathBuf {

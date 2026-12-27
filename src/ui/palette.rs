@@ -11,6 +11,7 @@ pub enum PaletteAction {
     SearchMode(SearchMode),
     NewNote,
     ToggleSidebar,
+    ToggleDock,
     TogglePin,
     CheckUpdate,
     OpenDownloads,
@@ -43,13 +44,17 @@ pub fn items_for(s: &AppState) -> Vec<PaletteItem> {
         PaletteItem { key: "mode-saved".into(), label: "Open Saved Favorites".into(), hint: "Media", icon: &ic::STAR, action: PaletteAction::Go(Route::Media) },
         PaletteItem { key: "act-newnote".into(), label: "New Note".into(), hint: "Notes", icon: &ic::PLUS, action: PaletteAction::NewNote },
         PaletteItem { key: "act-sidebar".into(), label: "Toggle Sidebar".into(), hint: "Window", icon: &ic::PANEL_LEFT, action: PaletteAction::ToggleSidebar },
+        PaletteItem { key: "act-dock".into(), label: "Toggle Docking".into(), hint: "Window", icon: &ic::PANEL_RIGHT, action: PaletteAction::ToggleDock },
         PaletteItem { key: "act-pin".into(), label: "Toggle Always on Top".into(), hint: "Window", icon: &ic::PIN, action: PaletteAction::TogglePin },
         PaletteItem { key: "act-dl".into(), label: "Open Downloads Folder".into(), hint: "Files", icon: &ic::FOLDER, action: PaletteAction::OpenDownloads },
         PaletteItem { key: "act-upd".into(), label: "Check for Updates".into(), hint: "App", icon: &ic::REFRESH_CW, action: PaletteAction::CheckUpdate },
         PaletteItem { key: "set-gen".into(), label: "Settings: General".into(), hint: "Settings", icon: &ic::SLIDERS_HORIZONTAL, action: PaletteAction::Go(Route::Settings(SettingsTab::General)) },
+        PaletteItem { key: "set-apps".into(), label: "Settings: Target Apps".into(), hint: "Settings", icon: &ic::APP_WINDOW, action: PaletteAction::Go(Route::Settings(SettingsTab::Apps)) },
+        PaletteItem { key: "set-shortcuts".into(), label: "Settings: Shortcuts".into(), hint: "Settings", icon: &ic::KEYBOARD, action: PaletteAction::Go(Route::Settings(SettingsTab::Shortcuts)) },
         PaletteItem { key: "set-src".into(), label: "Settings: Sources".into(), hint: "Settings", icon: &ic::CPU, action: PaletteAction::Go(Route::Settings(SettingsTab::Sources)) },
         PaletteItem { key: "set-br".into(), label: "Settings: Browser".into(), hint: "Settings", icon: &ic::GLOBE, action: PaletteAction::Go(Route::Settings(SettingsTab::Browser)) },
-        PaletteItem { key: "set-tools".into(), label: "Settings: Tools".into(), hint: "Settings", icon: &ic::DOWNLOAD, action: PaletteAction::Go(Route::Settings(SettingsTab::Tools)) },
+        PaletteItem { key: "set-ytdlp".into(), label: "Settings: yt-dlp".into(), hint: "Settings", icon: &ic::DOWNLOAD, action: PaletteAction::Go(Route::Settings(SettingsTab::YtDlp)) },
+        PaletteItem { key: "set-tools".into(), label: "Settings: Tools".into(), hint: "Settings", icon: &ic::SLIDERS_HORIZONTAL, action: PaletteAction::Go(Route::Settings(SettingsTab::Tools)) },
         PaletteItem { key: "set-st".into(), label: "Settings: Storage".into(), hint: "Settings", icon: &ic::HARD_DRIVE, action: PaletteAction::Go(Route::Settings(SettingsTab::Storage)) },
         PaletteItem { key: "set-ab".into(), label: "Settings: About".into(), hint: "Settings", icon: &ic::INFO, action: PaletteAction::Go(Route::Settings(SettingsTab::About)) },
     ];
@@ -180,12 +185,13 @@ pub fn overlay(s: &AppState, p: Paint) -> El {
         .radius(k.radius.lg)
         .fill(k.c.layer_01)
         .border(p.hair, k.c.border_base)
+        .hit()
+        .on_press(|_: &mut AppState| {})
         .child(input)
         .child(list_col);
 
     el().key("palette-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::srgba_u8(0, 0, 0, 170))
         .pt(72.0)
         .px(16.0)
         .items_center()
@@ -222,6 +228,11 @@ pub fn overlay(s: &AppState, p: Paint) -> El {
             }
             _ => false,
         })
-        .on_press(|s: &mut AppState| s.close_palette())
+        .child(
+            el().key("palette-scrim")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::srgba_u8(0, 0, 0, 170))
+                .on_press(|s: &mut AppState| s.close_palette()),
+        )
         .child(card)
 }

@@ -41,8 +41,11 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Apps,
+    Shortcuts,
     Sources,
     Browser,
+    YtDlp,
     Tools,
     Storage,
     About,
@@ -52,8 +55,11 @@ impl SettingsTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Apps => "Target Apps",
+            Self::Shortcuts => "Shortcuts",
             Self::Sources => "Sources",
             Self::Browser => "Browser",
+            Self::YtDlp => "yt-dlp",
             Self::Tools => "Tools",
             Self::Storage => "Storage",
             Self::About => "About",
@@ -66,9 +72,15 @@ pub struct ToolUpdateDialog {
     pub tool_id: crate::tools::updater::ToolId,
     pub busy: bool,
     pub progress: f32,
-    pub status: String,
+    pub step: String,
+    pub detail: String,
+    pub log: Vec<String>,
+    pub log_open: bool,
+    pub copied_at: Option<Instant>,
     pub error: Option<String>,
     pub done_msg: Option<String>,
+    pub up_to_date_version: Option<String>,
+    pub cancel: Arc<AtomicBool>,
 }
 
 const MAX_LIVE_THUMBS: usize = 180;
@@ -163,6 +175,8 @@ pub fn dock_to_u8(m: DockMode) -> u8 {
         DockMode::Off => 0,
         DockMode::Left => 1,
         DockMode::Right => 2,
+        DockMode::Top => 3,
+        DockMode::Bottom => 4,
     }
 }
 
@@ -170,6 +184,8 @@ pub fn u8_to_dock(v: u8) -> DockMode {
     match v {
         1 => DockMode::Left,
         2 => DockMode::Right,
+        3 => DockMode::Top,
+        4 => DockMode::Bottom,
         _ => DockMode::Off,
     }
 }
@@ -180,18 +196,23 @@ pub struct SharedRuntime {
     pub hide_to_tray: Arc<AtomicBool>,
     pub manual_override: Arc<AtomicBool>,
     pub dock_mode: Arc<AtomicU8>,
+    pub dock_pinned: Arc<AtomicBool>,
+    pub dock_position: Arc<AtomicU8>,
+    pub auto_dock_target_apps: Arc<AtomicBool>,
     pub auto_collapse: Arc<AtomicBool>,
     pub collapsed: Arc<AtomicBool>,
     pub panel_busy: Arc<AtomicBool>,
     pub dragging: Arc<AtomicBool>,
     pub expanded_width: Arc<AtomicI32>,
+    pub expanded_height: Arc<AtomicI32>,
     pub browser_auto_import: Arc<AtomicBool>,
     pub browser_adblock: Arc<AtomicBool>,
     pub premiere_open: Arc<AtomicBool>,
     pub dock_attached: Arc<AtomicBool>,
     pub has_edge_overhang: Arc<AtomicBool>,
     pub watcher_active: Arc<AtomicBool>,
-    pub host_label: Arc<Mutex<&'static str>>,
+    pub host_label: Arc<Mutex<String>>,
+    pub target_apps: Arc<Mutex<Vec<crate::config::TargetApp>>>,
     pub override_root: Arc<Mutex<Option<String>>>,
     pub dock_rt: Arc<Mutex<DockRuntime>>,
 }
@@ -205,6 +226,9 @@ impl SharedRuntime {
             hide_to_tray: Arc::new(AtomicBool::new(cfg.hide_to_tray)),
             manual_override: Arc::new(AtomicBool::new(true)),
             dock_mode: Arc::new(AtomicU8::new(dock_to_u8(cfg.dock_mode))),
+            dock_pinned: Arc::new(AtomicBool::new(cfg.dock_pinned)),
+            dock_position: Arc::new(AtomicU8::new(dock_to_u8(cfg.preferred_dock_mode()))),
+            auto_dock_target_apps: Arc::new(AtomicBool::new(cfg.auto_dock_target_apps)),
             auto_collapse: Arc::new(AtomicBool::new(cfg.auto_collapse)),
             collapsed: Arc::new(AtomicBool::new(false)),
             panel_busy: Arc::new(AtomicBool::new(false)),
@@ -213,13 +237,20 @@ impl SharedRuntime {
                 cfg.expanded_width
                     .clamp(MIN_EXPANDED_WIDTH, crate::platform::docking::MAX_EXPANDED_WIDTH),
             )),
+            expanded_height: Arc::new(AtomicI32::new(
+                cfg.expanded_height.clamp(
+                    crate::platform::docking::MIN_EXPANDED_HEIGHT,
+                    crate::platform::docking::MAX_EXPANDED_HEIGHT,
+                ),
+            )),
             browser_auto_import: Arc::new(AtomicBool::new(cfg.browser_auto_import)),
             browser_adblock: Arc::new(AtomicBool::new(cfg.browser_adblock)),
             premiere_open: Arc::new(AtomicBool::new(false)),
             dock_attached: Arc::new(AtomicBool::new(false)),
             has_edge_overhang: Arc::new(AtomicBool::new(false)),
             watcher_active: Arc::new(AtomicBool::new(false)),
-            host_label: Arc::new(Mutex::new("Premiere Pro")),
+            host_label: Arc::new(Mutex::new("Desktop".to_string())),
+            target_apps: Arc::new(Mutex::new(cfg.target_apps.clone())),
             override_root: Arc::new(Mutex::new(override_opt)),
             dock_rt: Arc::new(Mutex::new(DockRuntime::default())),
         }
@@ -235,7 +266,9 @@ pub enum ItemInfoKind {
 #[derive(Debug, Clone)]
 pub struct ItemInfoModal {
     pub kind: ItemInfoKind,
+    #[allow(dead_code)]
     pub origin_rect: Option<[f32; 4]>,
+    #[allow(dead_code)]
     pub opened_at: Instant,
     pub closing_at: Option<Instant>,
     pub copied_field: Option<(&'static str, Instant)>,
@@ -311,6 +344,14 @@ pub struct AppState {
     pub nav_lifted: Option<PinnedTab>,
     pub home_mode_drag_origin: Option<SearchMode>,
     pub shortcut_recording: bool,
+    pub shortcut_recording_action: Option<crate::config::ShortcutAction>,
+    pub hotkey_manager: Option<Arc<crate::platform::hotkeys::HotkeyManager>>,
+    pub apps_picker_open: bool,
+    pub apps_picker_search: TextEdit,
+    pub running_apps: Vec<win32::RunningApp>,
+    pub apps_add_name: TextEdit,
+    pub apps_add_exe: TextEdit,
+    pub app_icons: HashMap<String, Option<Image>>,
     pub bm_ctx_menu: Option<(Option<usize>, PointerPress)>,
     pub show_new_pack_input: bool,
 
@@ -338,6 +379,7 @@ pub struct AppState {
     pub font_category: FontCategory,
     pub font_format: FontFormat,
     pub font_selected: Option<String>,
+    pub font_detail_open: bool,
     pub font_weights_selected: Vec<u16>,
     pub font_include_italic: bool,
     pub font_downloading: bool,
@@ -438,12 +480,35 @@ pub struct AppState {
     pub yt_log: Vec<String>,
     pub yt_log_open: bool,
     pub yt_log_copied_at: Option<Instant>,
+    pub yt_log_viewing_title: Option<String>,
+    pub yt_log_viewing_lines: Vec<String>,
+    pub yt_last_failed_url: Option<String>,
+    pub yt_last_failed_mode: Option<YtMode>,
     pub yt_cancel: Arc<AtomicBool>,
     pub yt_finished: Vec<(YtFinishedItem, Option<Image>)>,
     pub yt_history_loaded: bool,
     pub yt_confirm_redl: Option<YtFinishedItem>,
     pub yt_last_thumb_url: Option<String>,
     pub yt_last_duration: Option<f64>,
+
+    // Settings -> yt-dlp state
+    pub yt_installed_browsers: Vec<config::YtCookiesBrowser>,
+    pub yt_browser_profiles: Vec<crate::tools::ytdlp_browsers::BrowserProfileEntry>,
+    pub yt_cookie_test_busy: bool,
+    pub yt_cookie_test_result: Option<(bool, String)>,
+    pub yt_cookie_picker_open: bool,
+    pub yt_cookie_search_edit: TextEdit,
+    pub yt_paste_cookies_open: bool,
+    pub yt_paste_cookies_edit: TextEdit,
+    pub yt_cookies_file_edit: TextEdit,
+    pub yt_cookies_profile_edit: TextEdit,
+    pub yt_cookies_container_edit: TextEdit,
+    pub yt_output_dir_edit: TextEdit,
+    pub yt_custom_tpl_edit: TextEdit,
+    pub yt_sub_langs_edit: TextEdit,
+    pub yt_proxy_edit: TextEdit,
+    pub yt_extra_args_edit: TextEdit,
+    pub yt_cmd_preview_edit: TextEdit,
 
     // Shared double-click hero-lerp item info modal (SFX & yt-dlp)
     pub item_info_dialog: Option<ItemInfoModal>,
@@ -468,7 +533,7 @@ pub struct AppState {
 
     pub premiere_installed: bool,
     pub premiere_open: bool,
-    pub host_label: &'static str,
+    pub host_label: String,
     pub dock_attached: bool,
     pub has_edge_overhang: bool,
     pub bridge_installed: bool,
@@ -539,11 +604,13 @@ impl AppState {
             tokio_rt.handle().clone(),
         );
         let premiere_installed = win32::is_any_host_installed();
-        let host_found = win32::find_host_window();
+        let host_found = win32::find_target_window(&config.target_apps);
         let premiere_open = host_found.is_some();
-        let host_label = host_found.map(|(h, _)| h.label()).unwrap_or("Premiere Pro");
+        let host_label = host_found
+            .map(|m| m.name)
+            .unwrap_or_else(|| "Desktop".to_string());
         if let Ok(mut g) = shared.host_label.lock() {
-            *g = host_label;
+            *g = host_label.clone();
         }
         shared.premiere_open.store(premiere_open, Ordering::Relaxed);
         let bridge_installed = bridge::is_bridge_installed();
@@ -609,6 +676,8 @@ impl AppState {
             _ => YtAudioFormat::Mp3,
         };
         let init_yt_vq = match config.ytdlp_default_video_quality.as_str() {
+            "4k" => YtVideoQuality::Q2160,
+            "1440p" => YtVideoQuality::Q1440,
             "1080p" => YtVideoQuality::Q1080,
             "720p" => YtVideoQuality::Q720,
             "480p" => YtVideoQuality::Q480,
@@ -620,6 +689,16 @@ impl AppState {
             _ => YtVideoContainer::Mp4,
         };
         let init_browser_home = config.browser_home_url.clone();
+        let init_yt_cookies_file = TextEdit::new(config.ytdlp_cookies_file.clone());
+        let init_yt_cmd_preview =
+            TextEdit::new(&ytdlp::build_preview_command(&config, YtMode::Audio));
+        let init_yt_cookies_profile = TextEdit::new(config.ytdlp_cookies_profile.clone());
+        let init_yt_cookies_container = TextEdit::new(config.ytdlp_cookies_container.clone());
+        let init_yt_output_dir = TextEdit::new(config.ytdlp_output_dir.clone());
+        let init_yt_custom_tpl = TextEdit::new(config.ytdlp_custom_template.clone());
+        let init_yt_sub_langs = TextEdit::new(config.ytdlp_sub_langs.clone());
+        let init_yt_proxy = TextEdit::new(config.ytdlp_proxy.clone());
+        let init_yt_extra_args = TextEdit::new(config.ytdlp_extra_args.clone());
         Self {
             config,
             route: Route::Home,
@@ -684,6 +763,14 @@ impl AppState {
             nav_lifted: None,
             home_mode_drag_origin: None,
             shortcut_recording: false,
+            shortcut_recording_action: None,
+            hotkey_manager: None,
+            apps_picker_open: false,
+            apps_picker_search: TextEdit::new(""),
+            running_apps: Vec::new(),
+            apps_add_name: TextEdit::new(""),
+            apps_add_exe: TextEdit::new(""),
+            app_icons: HashMap::new(),
             bm_ctx_menu: None,
             show_new_pack_input: false,
             cache_stats_images: CacheStats::default(),
@@ -707,6 +794,7 @@ impl AppState {
             font_category: FontCategory::All,
             font_format: init_font_format,
             font_selected: Some("Inter".into()),
+            font_detail_open: false,
             font_weights_selected: vec![400, 500, 600, 700],
             font_include_italic: init_font_italic,
             font_downloading: false,
@@ -805,12 +893,33 @@ impl AppState {
             yt_log: Vec::new(),
             yt_log_open: false,
             yt_log_copied_at: None,
+            yt_log_viewing_title: None,
+            yt_log_viewing_lines: Vec::new(),
+            yt_last_failed_url: None,
+            yt_last_failed_mode: None,
             yt_cancel: Arc::new(AtomicBool::new(false)),
             yt_finished: Vec::new(),
             yt_history_loaded: false,
             yt_confirm_redl: None,
             yt_last_thumb_url: None,
             yt_last_duration: None,
+            yt_installed_browsers: Vec::new(),
+            yt_browser_profiles: Vec::new(),
+            yt_cookie_test_busy: false,
+            yt_cookie_test_result: None,
+            yt_cookie_picker_open: false,
+            yt_cookie_search_edit: TextEdit::new(""),
+            yt_paste_cookies_open: false,
+            yt_paste_cookies_edit: TextEdit::new(""),
+            yt_cookies_file_edit: init_yt_cookies_file,
+            yt_cookies_profile_edit: init_yt_cookies_profile,
+            yt_cookies_container_edit: init_yt_cookies_container,
+            yt_output_dir_edit: init_yt_output_dir,
+            yt_custom_tpl_edit: init_yt_custom_tpl,
+            yt_sub_langs_edit: init_yt_sub_langs,
+            yt_proxy_edit: init_yt_proxy,
+            yt_extra_args_edit: init_yt_extra_args,
+            yt_cmd_preview_edit: init_yt_cmd_preview,
             item_info_dialog: None,
             route_changed_at: Instant::now() - Duration::from_secs(1),
             search_morph_from_w: 0.0,
@@ -890,6 +999,17 @@ impl AppState {
         self.toast = Some((msg.into(), is_error, Instant::now()));
     }
 
+    pub fn dismiss_toast(&mut self) {
+        self.toast = None;
+    }
+
+    pub fn copy_toast(&mut self) {
+        if let Some((msg, _, _)) = self.toast.clone() {
+            let _ = win32::copy_text_to_clipboard(&msg);
+            self.show_toast("Copied", false);
+        }
+    }
+
     pub fn save_config(&self) {
         if self.persist_config {
             config::save(&self.config);
@@ -929,8 +1049,17 @@ impl AppState {
             Route::Settings(SettingsTab::Browser) => {
                 self.refresh_detected_browsers();
             }
+            Route::Settings(SettingsTab::YtDlp) => {
+                self.refresh_yt_browser_state();
+                self.ensure_tool_probes();
+                self.sync_yt_cmd_preview();
+            }
             Route::Settings(SettingsTab::Tools) => {
                 self.refresh_tools_info();
+            }
+            Route::Settings(SettingsTab::Apps) => {
+                self.refresh_running_apps();
+                self.refresh_target_app_icons();
             }
             Route::Browser => {
                 self.sync_webview(true);
@@ -1019,6 +1148,9 @@ impl AppState {
             && self.lightbox_id.is_none()
             && !self.palette_open
             && !self.yt_log_open
+            && !self.yt_cookie_picker_open
+            && !self.yt_paste_cookies_open
+            && !self.apps_picker_open
             && self.yt_confirm_redl.is_none()
             && self.item_info_dialog.is_none()
             && self.tool_update_dialog.is_none()
@@ -2092,8 +2224,259 @@ impl AppState {
         });
     }
 
+    pub fn set_tab_bar_position(&mut self, pos: crate::config::TabBarPosition) {
+        self.config.tab_bar_position = pos;
+        self.save_config();
+        self.sync_webview(self.route == Route::Browser);
+    }
+
+    pub fn set_sidebar_position(&mut self, pos: crate::config::SidebarPosition) {
+        self.config.sidebar_position = pos;
+        self.save_config();
+        self.sync_webview(self.route == Route::Browser);
+    }
+
+    pub fn set_dock_position(&mut self, edge: DockMode) {
+        let valid_edge = if edge == DockMode::Off { DockMode::Right } else { edge };
+        self.config.dock_position = valid_edge;
+        self.shared
+            .dock_position
+            .store(dock_to_u8(valid_edge), Ordering::Relaxed);
+        if self.config.dock_mode != DockMode::Off || self.config.dock_pinned {
+            self.set_dock_mode(valid_edge);
+        } else {
+            self.save_config();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_dock_pinned(&mut self, pinned: bool) {
+        self.config.dock_pinned = pinned;
+        self.shared.dock_pinned.store(pinned, Ordering::Relaxed);
+        if pinned {
+            let edge = self.config.preferred_dock_mode();
+            self.set_dock_mode(edge);
+        } else {
+            if !self.premiere_open || !self.config.auto_dock_target_apps {
+                self.set_dock_mode(DockMode::Off);
+            } else {
+                self.save_config();
+            }
+        }
+    }
+
+    pub fn toggle_dock(&mut self) {
+        let currently_docked = self.config.dock_mode != DockMode::Off || self.config.dock_pinned;
+        if currently_docked {
+            self.config.dock_pinned = false;
+            self.shared.dock_pinned.store(false, Ordering::Relaxed);
+            self.set_dock_mode(DockMode::Off);
+            self.show_toast("Undocked", false);
+        } else {
+            let edge = self.config.preferred_dock_mode();
+            self.config.dock_pinned = true;
+            self.shared.dock_pinned.store(true, Ordering::Relaxed);
+            self.set_dock_mode(edge);
+            let target = if self.premiere_open {
+                self.host_label.as_str()
+            } else {
+                "screen edge"
+            };
+            self.show_toast(format!("Docked to {target} ({})", edge.label()), false);
+        }
+    }
+
+    pub fn set_auto_dock_target_apps(&mut self, enabled: bool) {
+        self.config.auto_dock_target_apps = enabled;
+        self.shared
+            .auto_dock_target_apps
+            .store(enabled, Ordering::Relaxed);
+        if !enabled && !self.config.dock_pinned && self.config.dock_mode != DockMode::Off {
+            self.set_dock_mode(DockMode::Off);
+        }
+        self.save_config();
+    }
+
+    pub fn sync_target_apps_to_shared(&self) {
+        if let Ok(mut g) = self.shared.target_apps.lock() {
+            *g = self.config.target_apps.clone();
+        }
+    }
+
+    pub fn ensure_app_icon(&mut self, exe_or_path: &str) {
+        let key = exe_or_path
+            .trim()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(exe_or_path)
+            .to_lowercase();
+        if key.is_empty() || self.app_icons.contains_key(&key) {
+            return;
+        }
+        self.ensure_image_cache();
+        let img = win32::extract_exe_icon_png(exe_or_path, &self.running_apps).and_then(|bytes| {
+            self.image_cache.as_ref().map(|ic| {
+                let arc: Arc<[u8]> = bytes.into();
+                ic.load_scaled(arc, 32.0, 2.0)
+            })
+        });
+        self.app_icons.insert(key, img);
+    }
+
+    pub fn refresh_target_app_icons(&mut self) {
+        let exes: Vec<String> = self
+            .config
+            .target_apps
+            .iter()
+            .map(|a| a.exe.clone())
+            .chain(self.running_apps.iter().map(|r| r.exe_path.clone()))
+            .collect();
+        for exe in exes {
+            self.ensure_app_icon(&exe);
+        }
+    }
+
+    pub fn refresh_running_apps(&mut self) {
+        self.running_apps = win32::list_running_apps();
+        // Re-try any previously uncached icons now that running_apps has live exe paths.
+        let missing: Vec<String> = self
+            .config
+            .target_apps
+            .iter()
+            .filter(|a| {
+                let k = a.exe.to_lowercase();
+                self.app_icons.get(&k).is_none_or(|v| v.is_none())
+            })
+            .map(|a| a.exe.clone())
+            .collect();
+        for exe in missing {
+            self.app_icons.remove(&exe.to_lowercase());
+            self.ensure_app_icon(&exe);
+        }
+        let run_paths: Vec<String> = self.running_apps.iter().map(|r| r.exe_path.clone()).collect();
+        for p in run_paths {
+            self.ensure_app_icon(&p);
+        }
+    }
+
+    pub fn open_apps_picker(&mut self) {
+        self.refresh_running_apps();
+        self.apps_picker_search = TextEdit::new("");
+        self.apps_picker_open = true;
+        self.sync_webview(false);
+    }
+
+    pub fn close_apps_picker(&mut self) {
+        self.apps_picker_open = false;
+        self.sync_webview(self.route == Route::Browser);
+    }
+
+    pub fn add_target_app(&mut self, name: &str, exe: &str) -> bool {
+        let exe_trim = exe.trim();
+        if exe_trim.is_empty() {
+            self.show_toast("Enter an executable name (for example, blender.exe).", true);
+            return false;
+        }
+        let exe_norm = if exe_trim.to_lowercase().ends_with(".exe") {
+            exe_trim.to_string()
+        } else {
+            format!("{exe_trim}.exe")
+        };
+        let display = if name.trim().is_empty() {
+            exe_norm
+                .strip_suffix(".exe")
+                .or_else(|| exe_norm.strip_suffix(".EXE"))
+                .unwrap_or(&exe_norm)
+                .to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let exe_low = exe_norm.to_lowercase();
+        if self
+            .config
+            .target_apps
+            .iter()
+            .any(|a| a.exe.to_lowercase() == exe_low)
+        {
+            self.show_toast(format!("{display} is already in Target Apps."), false);
+            return false;
+        }
+        let id = exe_low
+            .strip_suffix(".exe")
+            .unwrap_or(&exe_low)
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        self.config.target_apps.push(crate::config::TargetApp {
+            id,
+            name: display.clone(),
+            exe: exe_norm,
+            enabled: true,
+            min_width: 600,
+            min_height: 400,
+            ignore_titles: Vec::new(),
+        });
+        self.sync_target_apps_to_shared();
+        self.ensure_app_icon(&self.config.target_apps.last().map(|a| a.exe.clone()).unwrap_or_default());
+        self.save_config();
+        self.show_toast(format!("Added {display} to Target Apps"), false);
+        true
+    }
+
+    pub fn add_target_app_from_inputs(&mut self) {
+        let name = self.apps_add_name.text.clone();
+        let exe = self.apps_add_exe.text.clone();
+        if self.add_target_app(&name, &exe) {
+            self.apps_add_name = TextEdit::new("");
+            self.apps_add_exe = TextEdit::new("");
+        }
+    }
+
+    pub fn pick_target_app_exe(&mut self) {
+        let owner = win32::find_self_window();
+        if let Some(path) = win32::pick_exe_file(owner) {
+            if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(fname)
+                    .to_string();
+                let full_s = path.to_string_lossy().to_string();
+                self.ensure_app_icon(&full_s);
+                let _ = self.add_target_app(&name, fname);
+            }
+        }
+    }
+
+    pub fn toggle_target_app(&mut self, id: &str) {
+        if let Some(app) = self.config.target_apps.iter_mut().find(|a| a.id == id) {
+            app.enabled = !app.enabled;
+            self.sync_target_apps_to_shared();
+            self.save_config();
+        }
+    }
+
+    pub fn remove_target_app(&mut self, id: &str) {
+        self.config.target_apps.retain(|a| a.id != id);
+        self.sync_target_apps_to_shared();
+        self.ensure_app_icon(&self.config.target_apps.last().map(|a| a.exe.clone()).unwrap_or_default());
+        self.save_config();
+    }
+
+    pub fn restore_default_target_apps(&mut self) {
+        self.config.target_apps = crate::config::default_target_apps();
+        self.sync_target_apps_to_shared();
+        self.ensure_app_icon(&self.config.target_apps.last().map(|a| a.exe.clone()).unwrap_or_default());
+        self.save_config();
+        self.show_toast("Restored default Target Apps", false);
+    }
+
     pub fn set_dock_mode(&mut self, mode: DockMode) {
         self.config.dock_mode = mode;
+        if mode != DockMode::Off {
+            self.config.dock_position = mode;
+            self.shared
+                .dock_position
+                .store(dock_to_u8(mode), Ordering::Relaxed);
+        }
         self.shared.dock_mode.store(dock_to_u8(mode), Ordering::Relaxed);
         if let Ok(mut g) = self.shared.dock_rt.lock() {
             g.last_rect = None;
@@ -2112,13 +2495,13 @@ impl AppState {
             }
         }
         if let Some(handle) = &self.app_handle {
-            let min_w = if mode == DockMode::Off {
-                MIN_EXPANDED_WIDTH as f32
+            let (min_w, min_h) = if mode == DockMode::Off || mode.is_horizontal() {
+                (MIN_EXPANDED_WIDTH as f32, 220.0)
             } else {
-                (MIN_EXPANDED_WIDTH + EDGE_OVERHANG) as f32
+                ((MIN_EXPANDED_WIDTH + EDGE_OVERHANG) as f32, 320.0)
             };
             handle.update(move |_, tx| {
-                tx.set_window_size_limits(Some((min_w, 320.0)), None);
+                tx.set_window_size_limits(Some((min_w, min_h)), None);
             });
         }
         self.save_config();
@@ -2305,7 +2688,7 @@ impl AppState {
                 self.bridge_installed = true;
                 self.bridge_version = bridge::installed_bridge_version();
                 self.dismiss_bridge_offer = true;
-                self.show_toast("Bridge installed — restart Premiere / After Effects", false);
+                self.show_toast("Bridge installed. Restart Premiere / After Effects.", false);
             }
             Err(e) => {
                 self.show_toast(e, true);
@@ -2492,10 +2875,131 @@ impl AppState {
     }
 
     // ---- Global hotkey & Command palette ----
+    #[allow(dead_code)]
     pub fn set_global_hotkey(&mut self, chord: &str) {
-        self.config.global_hotkey = chord.to_string();
+        self.set_shortcut(crate::config::ShortcutAction::ToggleWindow, chord);
+    }
+
+    pub fn set_shortcut(&mut self, action: crate::config::ShortcutAction, chord: &str) {
+        self.config.set_shortcut(action, chord);
         self.save_config();
-        self.show_toast("Shortcut saved — restart PPSidecar to apply", false);
+        if action.is_global() {
+            self.sync_global_hotkeys();
+        }
+        let label = crate::config::hotkey_label(chord);
+        if chord.trim().is_empty() {
+            self.show_toast(format!("Cleared shortcut for {}", action.label()), false);
+        } else {
+            self.show_toast(format!("Bound {label} to {}", action.label()), false);
+        }
+    }
+
+    pub fn clear_shortcut(&mut self, action: crate::config::ShortcutAction) {
+        self.set_shortcut(action, "");
+    }
+
+    pub fn reset_all_shortcuts(&mut self) {
+        self.config.reset_shortcuts();
+        self.save_config();
+        self.sync_global_hotkeys();
+        self.show_toast("Shortcuts reset to defaults", false);
+    }
+
+    pub fn sync_global_hotkeys(&self) {
+        if let Some(mgr) = &self.hotkey_manager {
+            mgr.update(self.config.global_shortcuts_map());
+        }
+    }
+
+    pub fn trigger_shortcut_action(
+        &mut self,
+        action: crate::config::ShortcutAction,
+        tx: Option<&mut Tx>,
+    ) {
+        use crate::config::ShortcutAction as A;
+        match action {
+            A::ToggleWindow => self.toggle_window_visibility(),
+            A::ToggleDock => self.toggle_dock(),
+            A::ToggleCollapse => {
+                if self.config.dock_mode != DockMode::Off {
+                    self.set_collapsed(!self.collapsed_ui);
+                } else {
+                    self.toggle_dock();
+                }
+            }
+            A::CycleDockEdge => {
+                let next = self.config.dock_mode.next_cycle();
+                self.config.dock_pinned = next != DockMode::Off;
+                self.shared
+                    .dock_pinned
+                    .store(self.config.dock_pinned, Ordering::Relaxed);
+                self.set_dock_mode(next);
+                self.show_toast(next.menu_label(), false);
+            }
+            A::CommandPalette => {
+                if self.palette_open {
+                    self.close_palette();
+                } else {
+                    self.open_palette();
+                }
+            }
+            A::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                self.sync_webview(self.route == Route::Browser);
+            }
+            A::TogglePin => {
+                let next = !self.config.always_on_top;
+                self.set_pinned(next);
+                self.show_toast(
+                    if next { "Always on top enabled" } else { "Always on top disabled" },
+                    false,
+                );
+            }
+            A::OpenDownloads => {
+                let dir = cache::resolve_downloads_dir(self.config.override_root_opt());
+                if let Err(e) = cache::open_folder_sync(&dir) {
+                    self.show_toast(e, true);
+                }
+            }
+            A::NewNote => {
+                self.create_new_note();
+                if let Some(t) = tx {
+                    self.navigate(Route::Notes, t);
+                } else {
+                    self.route = Route::Notes;
+                }
+            }
+            A::OpenSettings
+            | A::GoHome
+            | A::GoMedia
+            | A::GoNotes
+            | A::GoBrowser
+            | A::GoFonts
+            | A::GoRemoveBg
+            | A::GoConvert
+            | A::GoSfx
+            | A::GoMusic
+            | A::GoVideo => {
+                let target = match action {
+                    A::OpenSettings => Route::Settings(SettingsTab::General),
+                    A::GoHome => Route::Home,
+                    A::GoMedia => Route::Media,
+                    A::GoNotes => Route::Notes,
+                    A::GoBrowser => Route::Browser,
+                    A::GoFonts => Route::Fonts,
+                    A::GoRemoveBg => Route::RemoveBg,
+                    A::GoConvert => Route::VideoConvert,
+                    A::GoSfx => Route::Sfx,
+                    A::GoMusic => Route::Music,
+                    _ => Route::Video,
+                };
+                if let Some(t) = tx {
+                    self.navigate(target, t);
+                } else {
+                    self.route = target;
+                }
+            }
+        }
     }
 
     pub fn open_palette(&mut self) {
@@ -2539,6 +3043,9 @@ impl AppState {
             }
             PaletteAction::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
+            }
+            PaletteAction::ToggleDock => {
+                self.toggle_dock();
             }
             PaletteAction::TogglePin => {
                 self.set_pinned(!self.config.always_on_top);
@@ -2683,7 +3190,7 @@ impl AppState {
                         if total == 0 {
                             let msg = if skipped_v20 > 0 {
                                 format!(
-                                    "Skipped {skipped_v20} v20 app-bound cookies — try Firefox/Waterfox/Cromite or Import file"
+                                    "Skipped {skipped_v20} v20 app-bound cookies. Try Firefox/Waterfox/Cromite or Import file."
                                 )
                             } else {
                                 format!("No cookies found in {}", out.browser_label)
@@ -2830,7 +3337,7 @@ impl AppState {
             }
             if let Ok(g) = self.shared.host_label.lock() {
                 if *g != self.host_label {
-                    self.host_label = *g;
+                    self.host_label = g.clone();
                     changed = true;
                 }
             }
@@ -2858,7 +3365,10 @@ impl AppState {
             || self.note_ctx_menu.is_some()
             || self.note_delete_confirm.is_some()
             || self.lightbox_id.is_some()
-            || self.yt_log_open;
+            || self.yt_log_open
+            || self.yt_cookie_picker_open
+            || self.yt_paste_cookies_open
+            || self.tool_update_dialog.is_some();
         self.shared.panel_busy.store(busy_ui, Ordering::Relaxed);
 
         // Keep WebView2 bounds and overlay-aware visibility strictly synchronized
@@ -3116,19 +3626,20 @@ impl AppState {
 
         // Toast animation lifecycle:
         // 0..420ms: smooth slide-up + fade-in
-        // 420..2680ms: resting timer (0 CPU; wakes right on time for exit!)
-        // 2680..3000ms: smooth fade-out + slight slide-down
-        if let Some((_, _, at)) = self.toast {
+        // error toasts linger 6000ms so users can read or copy them; others 3000ms.
+        if let Some((_, is_err, at)) = self.toast {
+            let total_ms: u128 = if is_err { 6000 } else { 3000 };
+            let fade_start = total_ms - 320;
             let elapsed = at.elapsed();
             let ms = elapsed.as_millis();
-            if ms >= 3000 {
+            if ms >= total_ms {
                 self.toast = None;
                 changed = true;
-            } else if ms < 450 || ms >= 2650 {
+            } else if ms < 450 || ms >= fade_start.saturating_sub(30) {
                 changed = true;
                 need_frame = true;
             } else {
-                schedule_wake(Duration::from_millis((2680 - ms as u64).max(16)));
+                schedule_wake(Duration::from_millis((fade_start - ms).max(16) as u64));
             }
         }
 
@@ -3229,6 +3740,17 @@ impl AppState {
             let ms = copied_at.elapsed().as_millis();
             if ms >= 1600 {
                 self.yt_err_copied_at = None;
+                changed = true;
+            } else {
+                schedule_wake(Duration::from_millis((1600 - ms as u64).max(16)));
+            }
+        }
+        if let Some(copied_at) = self.tool_update_dialog.as_ref().and_then(|d| d.copied_at) {
+            let ms = copied_at.elapsed().as_millis();
+            if ms >= 1600 {
+                if let Some(d) = self.tool_update_dialog.as_mut() {
+                    d.copied_at = None;
+                }
                 changed = true;
             } else {
                 schedule_wake(Duration::from_millis((1600 - ms as u64).max(16)));
@@ -3421,8 +3943,13 @@ impl AppState {
         out
     }
 
+    pub fn close_font_detail(&mut self) {
+        self.font_detail_open = false;
+    }
+
     pub fn select_font(&mut self, family: &str) {
         self.font_selected = Some(family.to_string());
+        self.font_detail_open = true;
         self.font_error = None;
         self.font_last_dir = None;
         self.font_last_count = 0;
@@ -4164,11 +4691,42 @@ impl AppState {
         let Some(handle) = self.app_handle.clone() else {
             return;
         };
+        let auto_cache = self.config.sfx_auto_cache;
         self.sfx_fetching_id = Some(id.to_string());
         self.sfx_pending_play_id = Some(id.to_string());
         let http = self.http.clone();
         self.tokio_rt.spawn(async move {
-            let res = sfx::ensure_sfx_cached(&http, &item.mp3_url, &item.title, root_opt.as_deref()).await;
+            let res = if auto_cache {
+                sfx::ensure_sfx_cached(&http, &item.mp3_url, &item.title, root_opt.as_deref())
+                    .await
+                    .map(|(p, sz, d, sha)| (p, sz, d, Some(sha), true))
+            } else {
+                // Stream to temp dir without writing permanently to SfxCache.
+                let temp_dir = std::env::temp_dir().join("ppsidecar_sfx_stream");
+                let _ = tokio::fs::create_dir_all(&temp_dir).await;
+                let tmp_path = temp_dir.join(format!("{}.mp3", sfx::sfx_url_key(&item.mp3_url)));
+                let fetched = http
+                    .get(&item.mp3_url)
+                    .header("User-Agent", crate::providers::BROWSER_UA)
+                    .timeout(std::time::Duration::from_secs(20))
+                    .send()
+                    .await;
+                match fetched {
+                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                        Ok(bytes) => {
+                            let sz = bytes.len() as u64;
+                            let dur = sfx::estimate_mp3_duration_ms(&bytes);
+                            match tokio::fs::write(&tmp_path, &bytes).await {
+                                Ok(()) => Ok((tmp_path, sz, dur, None, false)),
+                                Err(e) => Err(format!("Temp write failed: {e}")),
+                            }
+                        }
+                        Err(e) => Err(format!("SFX stream error: {e}")),
+                    },
+                    Ok(resp) => Err(format!("SFX returned HTTP {}", resp.status().as_u16())),
+                    Err(e) => Err(format!("SFX request failed: {e}")),
+                }
+            };
             handle.update_if(move |s, _| {
                 if s.sfx_fetching_id.as_deref() == Some(item.id.as_str()) {
                     s.sfx_fetching_id = None;
@@ -4178,14 +4736,18 @@ impl AppState {
                     s.sfx_pending_play_id = None;
                 }
                 match res {
-                    Ok((path, size, dur, sha)) => {
+                    Ok((path, size, dur, sha, cached)) => {
                         if let Some(it) = s.sfx_results.iter_mut().find(|x| x.id == item.id) {
-                            it.cached_path = Some(path.clone());
+                            if cached {
+                                it.cached_path = Some(path.clone());
+                            }
                             it.byte_size = Some(size);
                             if dur.is_some() {
                                 it.duration_ms = dur;
                             }
-                            it.sha256 = Some(sha);
+                            if sha.is_some() {
+                                it.sha256 = sha;
+                            }
                         }
                         if want_play {
                             s.sfx_fade = None;
@@ -4367,17 +4929,63 @@ impl AppState {
 
     pub fn push_yt_log(&mut self, line: String) {
         self.yt_log.push(line);
-        if self.yt_log.len() > 2000 {
-            let drop_n = self.yt_log.len() - 2000;
+        if self.yt_log.len() > 3000 {
+            let drop_n = self.yt_log.len() - 3000;
             self.yt_log.drain(0..drop_n);
         }
     }
 
+    pub fn active_yt_log_lines(&self) -> &[String] {
+        if self.yt_log_viewing_title.is_some() {
+            &self.yt_log_viewing_lines
+        } else {
+            &self.yt_log
+        }
+    }
+
+    pub fn clear_yt_log(&mut self) {
+        if self.yt_log_viewing_title.is_some() {
+            self.yt_log_viewing_title = None;
+            self.yt_log_viewing_lines.clear();
+        } else {
+            self.yt_log.clear();
+        }
+    }
+
+    pub fn open_yt_session_log(&mut self) {
+        self.yt_log_viewing_title = None;
+        self.yt_log_viewing_lines.clear();
+        self.yt_log_open = true;
+        self.sync_webview(false);
+    }
+
+    pub fn open_yt_item_log(&mut self, idx: usize) {
+        let Some((item, _)) = self.yt_finished.get(idx) else {
+            return;
+        };
+        if !item.log_tail.is_empty() {
+            self.yt_log_viewing_title = Some(item.title.clone());
+            self.yt_log_viewing_lines = item.log_tail.clone();
+        } else if let Some(err) = &item.error {
+            self.yt_log_viewing_title = Some(item.title.clone());
+            self.yt_log_viewing_lines = vec![
+                format!("URL: {}", item.source_url),
+                format!("ERROR: {err}"),
+            ];
+        } else {
+            self.yt_log_viewing_title = None;
+            self.yt_log_viewing_lines.clear();
+        }
+        self.yt_log_open = true;
+        self.sync_webview(false);
+    }
+
     pub fn copy_yt_log(&mut self) {
-        if self.yt_log.is_empty() {
+        let lines = self.active_yt_log_lines();
+        if lines.is_empty() {
             return;
         }
-        let text = self.yt_log.join("\r\n");
+        let text = lines.join("\r\n");
         let ok = win32::copy_text_to_clipboard(&text).is_ok();
         if ok {
             self.yt_log_copied_at = Some(Instant::now());
@@ -4403,8 +5011,215 @@ impl AppState {
     }
 
     pub fn set_ytdlp_cookies_browser(&mut self, browser: crate::config::YtCookiesBrowser) {
+        if self.config.ytdlp_cookies_browser != browser {
+            self.config.ytdlp_cookies_profile.clear();
+            self.yt_cookies_profile_edit = TextEdit::new("");
+        }
         self.config.ytdlp_cookies_browser = browser;
+        self.yt_cookie_test_result = None;
         self.save_config();
+        self.sync_yt_cmd_preview();
+        self.refresh_yt_browser_state();
+    }
+
+    pub fn refresh_yt_browser_state(&mut self) {
+        let browser = self.config.ytdlp_cookies_browser;
+        let custom_dir = if browser == config::YtCookiesBrowser::CustomProfile {
+            Some(self.config.ytdlp_cookies_profile.clone())
+        } else {
+            None
+        };
+        let Some(handle) = self.app_handle.clone() else {
+            self.yt_installed_browsers = crate::tools::ytdlp_browsers::detect_installed_browsers();
+            self.yt_browser_profiles = crate::tools::ytdlp_browsers::discover_browser_profiles(
+                browser,
+                custom_dir.as_deref(),
+            );
+            return;
+        };
+        self.tokio_rt.spawn_blocking(move || {
+            let installed = crate::tools::ytdlp_browsers::detect_installed_browsers();
+            let profiles = crate::tools::ytdlp_browsers::discover_browser_profiles(
+                browser,
+                custom_dir.as_deref(),
+            );
+            handle.update_if(move |s, _| {
+                s.yt_installed_browsers = installed;
+                if s.config.ytdlp_cookies_browser == browser {
+                    s.yt_browser_profiles = profiles;
+                }
+                true
+            });
+        });
+    }
+
+    pub fn set_ytdlp_cookies_profile(&mut self, profile: &str) {
+        self.config.ytdlp_cookies_profile = profile.trim().to_string();
+        self.yt_cookies_profile_edit = TextEdit::new(self.config.ytdlp_cookies_profile.clone());
+        self.yt_cookie_test_result = None;
+        self.save_config();
+        if self.config.ytdlp_cookies_browser == config::YtCookiesBrowser::CustomProfile {
+            self.refresh_yt_browser_state();
+        }
+    }
+
+    pub fn set_ytdlp_cookies_container(&mut self, val: &str) {
+        self.config.ytdlp_cookies_container = val.trim().to_string();
+        self.yt_cookie_test_result = None;
+        self.save_config();
+    }
+
+    pub fn pick_ytdlp_cookies_file(&mut self) {
+        let hwnd = win32::find_self_window();
+        if let Some(p) = win32::pick_cookies_txt_file(hwnd) {
+            let ps = p.to_string_lossy().to_string();
+            self.config.ytdlp_cookies_browser = config::YtCookiesBrowser::CookiesFile;
+            self.config.ytdlp_cookies_file = ps.clone();
+            self.yt_cookies_file_edit = TextEdit::new(ps);
+            self.yt_cookie_test_result = None;
+            self.save_config();
+            self.test_ytdlp_cookies();
+        }
+    }
+
+    pub fn apply_ytdlp_cookies_file(&mut self) {
+        self.config.ytdlp_cookies_file = self.yt_cookies_file_edit.text.trim().to_string();
+        self.yt_cookie_test_result = None;
+        self.save_config();
+    }
+
+    pub fn save_pasted_ytdlp_cookies(&mut self) {
+        let raw = self.yt_paste_cookies_edit.text.trim().to_string();
+        if raw.is_empty() {
+            self.show_toast("Paste Netscape cookies.txt content first", true);
+            return;
+        }
+        let parsed = browser::cookies::parse_netscape_cookies(&raw);
+        if parsed.is_empty() {
+            self.show_toast("No valid Netscape cookies detected in pasted text", true);
+            return;
+        }
+        let dest = cache::app_data_root(self.config.override_root_opt()).join("ytdlp-cookies.txt");
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&dest, browser::cookies::format_netscape_cookies(&parsed)) {
+            self.show_toast(format!("Failed to save cookies.txt: {e}"), true);
+            return;
+        }
+        let ps = dest.to_string_lossy().to_string();
+        self.config.ytdlp_cookies_browser = config::YtCookiesBrowser::CookiesFile;
+        self.config.ytdlp_cookies_file = ps.clone();
+        self.yt_cookies_file_edit = TextEdit::new(ps);
+        self.yt_paste_cookies_open = false;
+        self.yt_paste_cookies_edit = TextEdit::new("");
+        self.save_config();
+        let yt_cnt = browser::cookies::count_youtube_cookies(&parsed);
+        self.yt_cookie_test_result = Some((
+            true,
+            format!("Saved {} cookies ({yt_cnt} YouTube/Google)", parsed.len()),
+        ));
+        self.show_toast(format!("Saved {} cookies", parsed.len()), false);
+    }
+
+    pub fn pick_ytdlp_custom_profile_folder(&mut self) {
+        let hwnd = win32::find_self_window();
+        if let Some(dir) = win32::pick_folder(hwnd, "Select browser profile or User Data folder") {
+            let ds = dir.to_string_lossy().to_string();
+            self.config.ytdlp_cookies_browser = config::YtCookiesBrowser::CustomProfile;
+            self.config.ytdlp_cookies_profile = ds.clone();
+            self.yt_cookies_profile_edit = TextEdit::new(ds);
+            self.yt_cookie_test_result = None;
+            self.save_config();
+            self.refresh_yt_browser_state();
+            self.test_ytdlp_cookies();
+        }
+    }
+
+    pub fn pick_ytdlp_output_folder(&mut self) {
+        let hwnd = win32::find_self_window();
+        if let Some(dir) = win32::pick_folder(hwnd, "Select yt-dlp download folder") {
+            let ds = dir.to_string_lossy().to_string();
+            self.config.ytdlp_output_dir = ds.clone();
+            self.yt_output_dir_edit = TextEdit::new(ds);
+            self.save_config();
+        }
+    }
+
+    pub fn test_ytdlp_cookies(&mut self) {
+        if self.yt_cookie_test_busy {
+            return;
+        }
+        let browser = self.config.ytdlp_cookies_browser;
+        let profile = self.config.ytdlp_cookies_profile.clone();
+        let file = self.config.ytdlp_cookies_file.clone();
+        let container = self.config.ytdlp_cookies_container.clone();
+        let Some(handle) = self.app_handle.clone() else {
+            let rep = crate::tools::ytdlp_browsers::test_cookie_config(
+                browser, &profile, &file, &container,
+            );
+            self.yt_cookie_test_result = Some((rep.ok, rep.summary));
+            return;
+        };
+        self.yt_cookie_test_busy = true;
+        self.yt_cookie_test_result = None;
+        self.tokio_rt.spawn_blocking(move || {
+            let rep = crate::tools::ytdlp_browsers::test_cookie_config(
+                browser, &profile, &file, &container,
+            );
+            handle.update_if(move |s, _| {
+                s.yt_cookie_test_busy = false;
+                s.yt_cookie_test_result = Some((rep.ok, rep.summary));
+                true
+            });
+        });
+    }
+
+    pub fn reset_ytdlp_settings(&mut self) {
+        let def = AppConfig::default();
+        self.config.ytdlp_cookies_browser = def.ytdlp_cookies_browser;
+        self.config.ytdlp_cookies_profile = def.ytdlp_cookies_profile.clone();
+        self.config.ytdlp_cookies_file = def.ytdlp_cookies_file.clone();
+        self.config.ytdlp_cookies_container = def.ytdlp_cookies_container.clone();
+        self.config.ytdlp_default_audio_format = def.ytdlp_default_audio_format.clone();
+        self.config.ytdlp_audio_quality = def.ytdlp_audio_quality.clone();
+        self.config.ytdlp_default_video_quality = def.ytdlp_default_video_quality.clone();
+        self.config.ytdlp_default_video_container = def.ytdlp_default_video_container.clone();
+        self.config.ytdlp_prefer_mp4_compat = def.ytdlp_prefer_mp4_compat;
+        self.config.ytdlp_output_dir = def.ytdlp_output_dir.clone();
+        self.config.ytdlp_filename_template = def.ytdlp_filename_template.clone();
+        self.config.ytdlp_custom_template = def.ytdlp_custom_template.clone();
+        self.config.ytdlp_embed_metadata = def.ytdlp_embed_metadata;
+        self.config.ytdlp_embed_thumbnail = def.ytdlp_embed_thumbnail;
+        self.config.ytdlp_write_subtitles = def.ytdlp_write_subtitles;
+        self.config.ytdlp_sub_langs = def.ytdlp_sub_langs.clone();
+        self.config.ytdlp_split_chapters = def.ytdlp_split_chapters;
+        self.config.ytdlp_sponsorblock = def.ytdlp_sponsorblock.clone();
+        self.config.ytdlp_no_playlist = def.ytdlp_no_playlist;
+        self.config.ytdlp_use_deno_js = def.ytdlp_use_deno_js;
+        self.config.ytdlp_remote_ejs = def.ytdlp_remote_ejs;
+        self.config.ytdlp_force_ipv4 = def.ytdlp_force_ipv4;
+        self.config.ytdlp_rate_limit = def.ytdlp_rate_limit.clone();
+        self.config.ytdlp_retries = def.ytdlp_retries;
+        self.config.ytdlp_proxy = def.ytdlp_proxy.clone();
+        self.config.ytdlp_extra_args = def.ytdlp_extra_args.clone();
+
+        self.yt_audio_format = YtAudioFormat::Mp3;
+        self.yt_video_quality = YtVideoQuality::Best;
+        self.yt_video_container = YtVideoContainer::Mp4;
+        self.yt_cookies_file_edit = TextEdit::new("");
+        self.yt_cookies_profile_edit = TextEdit::new("");
+        self.yt_cookies_container_edit = TextEdit::new("");
+        self.yt_output_dir_edit = TextEdit::new("");
+        self.yt_custom_tpl_edit = TextEdit::new(def.ytdlp_custom_template);
+        self.yt_sub_langs_edit = TextEdit::new(def.ytdlp_sub_langs);
+        self.yt_proxy_edit = TextEdit::new("");
+        self.yt_extra_args_edit = TextEdit::new("");
+        self.yt_cookie_test_result = None;
+        self.save_config();
+        self.sync_yt_cmd_preview();
+        self.refresh_yt_browser_state();
+        self.show_toast("yt-dlp settings reset to defaults", false);
     }
 
     pub fn cancel_yt_download(&mut self) {
@@ -4442,21 +5257,55 @@ impl AppState {
             f32::from_bits(b[3]),
         ])
         .filter(|r| r[2] > 0.0 && r[3] > 0.0);
+        let need_probe = !item.failed && item.probe.is_none() && item.path.is_file();
+        let probe_id = item.id.clone();
+        let probe_path = item.path.clone();
+        let hi_cover = item.cover_bytes.as_ref().and_then(|bytes| {
+            self.ensure_image_cache();
+            self.image_cache.as_ref().map(|ic| {
+                let arc: Arc<[u8]> = bytes.clone().into();
+                ic.load_scaled(arc, 420.0, 2.0)
+            })
+        }).or(cover);
         self.item_info_dialog = Some(ItemInfoModal {
-            kind: ItemInfoKind::YtDlp(item, cover),
+            kind: ItemInfoKind::YtDlp(item, hi_cover),
             origin_rect,
             opened_at: Instant::now(),
             closing_at: None,
             copied_field: None,
         });
+        if need_probe {
+            if let Some(handle) = self.app_handle.clone() {
+                self.tokio_rt.spawn(async move {
+                    let probed = tokio::task::spawn_blocking(move || ytdlp::probe_media_info(&probe_path))
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(probe) = probed {
+                        handle.update_if(move |s, _| {
+                            for (it, _) in &mut s.yt_finished {
+                                if it.id == probe_id {
+                                    it.probe = Some(probe.clone());
+                                }
+                            }
+                            if let Some(modal) = &mut s.item_info_dialog {
+                                if let ItemInfoKind::YtDlp(ref mut it, _) = modal.kind {
+                                    if it.id == probe_id {
+                                        it.probe = Some(probe);
+                                    }
+                                }
+                            }
+                            ytdlp::save_history(&s.yt_finished, s.config.override_root_opt());
+                            true
+                        });
+                    }
+                });
+            }
+        }
     }
 
     pub fn close_item_info(&mut self) {
-        if let Some(m) = self.item_info_dialog.as_mut() {
-            if m.closing_at.is_none() {
-                m.closing_at = Some(Instant::now());
-            }
-        }
+        self.item_info_dialog = None;
     }
 
     pub fn copy_info_field(&mut self, field: &'static str, value: &str) {
@@ -4500,12 +5349,48 @@ impl AppState {
         self.yt_finished
             .iter()
             .find(|(it, _)| {
-                it.media_id == media_id
+                !it.failed
+                    && it.media_id == media_id
                     && it.is_audio == want_audio
                     && it.ext.eq_ignore_ascii_case(want_ext)
                     && it.path.is_file()
             })
             .map(|(it, _)| it.clone())
+    }
+
+    pub fn retry_yt_item(&mut self, idx: usize) {
+        let Some((item, _)) = self.yt_finished.get(idx).cloned() else {
+            return;
+        };
+        if item.source_url.trim().is_empty() {
+            self.show_toast("No source URL saved for this item", true);
+            return;
+        }
+        self.yt_url = TextEdit::new(item.source_url.clone());
+        self.yt_mode = if item.is_audio { YtMode::Audio } else { YtMode::Video };
+        if let Some(af) = item.audio_format {
+            self.yt_audio_format = af;
+        }
+        if let Some(vq) = item.video_quality {
+            self.yt_video_quality = vq;
+        }
+        if let Some(vc) = item.video_container {
+            self.yt_video_container = vc;
+        }
+        self.yt_log_open = false;
+        self.item_info_dialog = None;
+        self.start_yt_download_inner(true);
+    }
+
+    pub fn retry_last_yt_download(&mut self) {
+        if let Some(url) = self.yt_last_failed_url.clone() {
+            self.yt_url = TextEdit::new(url);
+        }
+        if let Some(mode) = self.yt_last_failed_mode {
+            self.yt_mode = mode;
+        }
+        self.yt_log_open = false;
+        self.start_yt_download_inner(true);
     }
 
     pub fn confirm_yt_redownload(&mut self) {
@@ -4543,13 +5428,13 @@ impl AppState {
         if ytdlp::detect_media_link_kind(&url) == Some(ytdlp::MediaLinkKind::YouTubeMusic) {
             self.yt_mode = YtMode::Audio;
         }
-        let opts = YtOptions {
-            mode: self.yt_mode,
-            audio_format: self.yt_audio_format,
-            video_quality: self.yt_video_quality,
-            video_container: self.yt_video_container,
-            cookies_browser: self.config.ytdlp_cookies_browser,
-        };
+        let opts = YtOptions::from_config(
+            &self.config,
+            self.yt_mode,
+            self.yt_audio_format,
+            self.yt_video_quality,
+            self.yt_video_container,
+        );
         self.ensure_yt_history_loaded();
         if !force {
             if let Some(existing) = self.find_existing_yt_download(&url, &opts) {
@@ -4566,7 +5451,11 @@ impl AppState {
         };
 
         let root_opt = self.config.override_root_opt().map(String::from);
-        let out_dir = ytdlp::ytdlp_output_dir(opts.mode, root_opt.as_deref());
+        let out_dir = ytdlp::ytdlp_output_dir_with_override(
+            opts.mode,
+            root_opt.as_deref(),
+            Some(self.config.ytdlp_output_dir.as_str()),
+        );
         let ff_path = self.vc_ffmpeg.clone();
         let http = self.http.clone();
         let media_id = ytdlp::extract_media_id(&url);
@@ -4584,15 +5473,24 @@ impl AppState {
         self.yt_error = None;
         self.yt_last_thumb_url = None;
         self.yt_last_duration = None;
-        self.yt_log.clear();
+        self.yt_log_viewing_title = None;
+        self.yt_log_viewing_lines.clear();
+        // Preserve previous run logs so failed attempts remain visible & copyable!
+        if !self.yt_log.is_empty() {
+            self.push_yt_log(String::new());
+        }
+        let mode_lbl = if opts.mode == YtMode::Audio { "Audio" } else { "Video" };
+        self.push_yt_log(format!("─── {mode_lbl} · {source_url} ───"));
         self.yt_wave_epoch = Instant::now();
 
         let meta_slot: Arc<Mutex<(Option<String>, String, Option<f64>)>> =
             Arc::new(Mutex::new((None, String::new(), None)));
+        let run_log_slot: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![format!("─── {mode_lbl} · {source_url} ───")]));
 
         self.tokio_rt.spawn(async move {
             let h_ev = handle.clone();
             let meta_cb = meta_slot.clone();
+            let log_cb = run_log_slot.clone();
             let res = ytdlp::run_ytdlp(
                 &yt_bin,
                 &url,
@@ -4609,6 +5507,14 @@ impl AppState {
                     {
                         if let Ok(mut m) = meta_cb.lock() {
                             *m = (thumbnail_url.clone(), title.clone(), *duration_secs);
+                        }
+                    }
+                    if let YtStreamEvent::Log(ref line) = ev {
+                        if let Ok(mut lg) = log_cb.lock() {
+                            lg.push(line.clone());
+                            if lg.len() > 80 {
+                                lg.remove(0);
+                            }
                         }
                     }
                     h_ev.update_if(move |s, _| {
@@ -4654,6 +5560,8 @@ impl AppState {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or((None, String::new(), None));
+            let title_fail_snap = title_snap.clone();
+            let run_log_tail = run_log_slot.lock().map(|g| g.clone()).unwrap_or_default();
 
             let finished_item = match res {
                 Ok(Some(path)) => {
@@ -4688,6 +5596,11 @@ impl AppState {
                     } else {
                         title_snap
                     };
+                    let p_probe = path.clone();
+                    let probe = tokio::task::spawn_blocking(move || ytdlp::probe_media_info(&p_probe))
+                        .await
+                        .ok()
+                        .flatten();
                     Ok(YtFinishedItem {
                         id: format!("yt-{}", cache::fnv1a_hex(&path.to_string_lossy())),
                         media_id: media_id.clone(),
@@ -4699,11 +5612,25 @@ impl AppState {
                         byte_size: size,
                         duration_secs: dur_snap,
                         cover_bytes,
+                        failed: false,
+                        error: None,
+                        audio_format: Some(opts.audio_format),
+                        video_quality: Some(opts.video_quality),
+                        video_container: Some(opts.video_container),
+                        log_tail: Vec::new(),
+                        probe,
                     })
                 }
                 Ok(None) => Err("Download finished but output path was not reported".into()),
                 Err(e) => Err(e),
             };
+
+            let failed_ext = if opts.mode == YtMode::Audio {
+                opts.audio_format.cli().to_ascii_uppercase()
+            } else {
+                opts.video_container.cli().to_ascii_uppercase()
+            };
+            let fail_opts = (opts.mode, opts.audio_format, opts.video_quality, opts.video_container);
 
             handle.update_if(move |s, _| {
                 s.yt_busy = false;
@@ -4713,6 +5640,10 @@ impl AppState {
                     Ok(item) => {
                         s.yt_progress_target = 1.0;
                         s.yt_phase = "Done".into();
+                        if s.yt_last_failed_url.as_deref() == Some(item.source_url.as_str()) {
+                            s.yt_last_failed_url = None;
+                            s.yt_last_failed_mode = None;
+                        }
                         s.ensure_image_cache();
                         let cover_img = item.cover_bytes.as_ref().and_then(|bytes| {
                             s.image_cache.as_ref().map(|ic| {
@@ -4721,7 +5652,7 @@ impl AppState {
                             })
                         });
                         let label = item.title.clone();
-                        // Deduplicate existing entry with same media_id + ext so recent list stays clean.
+                        // Deduplicate existing entry with same media_id + ext so retries replace failed items.
                         s.yt_finished.retain(|(x, _)| {
                             !(x.media_id == item.media_id
                                 && x.is_audio == item.is_audio
@@ -4741,7 +5672,48 @@ impl AppState {
                         } else {
                             s.yt_phase = "Failed".into();
                             s.yt_error = Some(e.clone());
+                            s.yt_last_failed_url = Some(source_url.clone());
+                            s.yt_last_failed_mode = Some(fail_opts.0);
                             s.push_yt_log(format!("ERROR: {e}"));
+                            let mut log_tail = run_log_tail;
+                            log_tail.push(format!("ERROR: {e}"));
+                            let fallback_title = if !title_fail_snap.is_empty() {
+                                title_fail_snap
+                            } else {
+                                source_url.clone()
+                            };
+                            let fail_item = YtFinishedItem {
+                                id: format!(
+                                    "yt-fail-{}",
+                                    cache::fnv1a_hex(&format!("{media_id}:{failed_ext}"))
+                                ),
+                                media_id: media_id.clone(),
+                                source_url: source_url.clone(),
+                                title: fallback_title,
+                                path: PathBuf::new(),
+                                ext: failed_ext.clone(),
+                                is_audio: fail_opts.0 == YtMode::Audio,
+                                byte_size: 0,
+                                duration_secs: dur_snap,
+                                cover_bytes: None,
+                                failed: true,
+                                error: Some(e.clone()),
+                                audio_format: Some(fail_opts.1),
+                                video_quality: Some(fail_opts.2),
+                                video_container: Some(fail_opts.3),
+                                log_tail,
+                                probe: None,
+                            };
+                            s.yt_finished.retain(|(x, _)| {
+                                !(x.media_id == fail_item.media_id
+                                    && x.is_audio == fail_item.is_audio
+                                    && x.ext.eq_ignore_ascii_case(&fail_item.ext))
+                            });
+                            s.yt_finished.insert(0, (fail_item, None));
+                            if s.yt_finished.len() > 50 {
+                                s.yt_finished.truncate(50);
+                            }
+                            ytdlp::save_history(&s.yt_finished, s.config.override_root_opt());
                             s.show_toast(e, true);
                         }
                     }
@@ -4896,7 +5868,29 @@ impl AppState {
         });
     }
 
+    pub fn sync_yt_cmd_preview(&mut self) {
+        let cmd = ytdlp::build_preview_command(&self.config, self.yt_mode);
+        if self.yt_cmd_preview_edit.text != cmd {
+            self.yt_cmd_preview_edit = TextEdit::new(&cmd);
+        }
+    }
+
     pub fn start_tool_update(&mut self, tool_id: crate::tools::updater::ToolId) {
+        self.start_tool_update_inner(tool_id, false);
+    }
+
+    pub fn force_tool_update(&mut self) {
+        let Some(id) = self.tool_update_dialog.as_ref().map(|d| d.tool_id) else {
+            return;
+        };
+        if self.tool_update_dialog.as_ref().is_some_and(|d| d.busy) {
+            return;
+        }
+        self.tool_update_dialog = None;
+        self.start_tool_update_inner(id, true);
+    }
+
+    fn start_tool_update_inner(&mut self, tool_id: crate::tools::updater::ToolId, force: bool) {
         if self
             .tool_update_dialog
             .as_ref()
@@ -4907,27 +5901,110 @@ impl AppState {
         let Some(handle) = self.app_handle.clone() else {
             return;
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let init_step = if force {
+            format!("Preparing {}…", tool_id.name())
+        } else {
+            format!("Checking {} version…", tool_id.name())
+        };
+        let init_detail = if force {
+            "Starting download…".into()
+        } else {
+            "Comparing installed version with latest release…".into()
+        };
         self.tool_update_dialog = Some(ToolUpdateDialog {
             tool_id,
             busy: true,
             progress: 0.02,
-            status: format!("Preparing {} update…", tool_id.name()),
+            step: init_step,
+            detail: init_detail,
+            log: vec![format!(
+                "{} {}…",
+                if force { "Updating" } else { "Checking" },
+                tool_id.name()
+            )],
+            log_open: tool_id == crate::tools::updater::ToolId::Rembg,
+            copied_at: None,
             error: None,
             done_msg: None,
+            up_to_date_version: None,
+            cancel: cancel.clone(),
         });
+        self.sync_webview(false);
         let http = self.http.clone();
         let root_opt = self.config.override_root_opt().map(String::from);
         self.tokio_rt.spawn(async move {
+            if !force && tool_id != crate::tools::updater::ToolId::Rembg {
+                let ver_check =
+                    crate::tools::updater::check_latest_version(tool_id, &http, root_opt.as_deref())
+                        .await;
+                if cancel.load(Ordering::Relaxed) {
+                    handle.update_if(move |s, _| {
+                        if let Some(d) = s.tool_update_dialog.as_mut() {
+                            d.busy = false;
+                            d.step = "Cancelled".into();
+                            d.detail = "Operation cancelled".into();
+                        }
+                        true
+                    });
+                    return;
+                }
+                if ver_check.up_to_date {
+                    let ver = ver_check
+                        .installed
+                        .or(ver_check.latest)
+                        .unwrap_or_else(|| "latest".into());
+                    let msg = format!(
+                        "{} is already on the latest version ({ver}).",
+                        tool_id.name()
+                    );
+                    handle.update_if(move |s, _| {
+                        if let Some(d) = s.tool_update_dialog.as_mut() {
+                            d.busy = false;
+                            d.progress = 1.0;
+                            d.step = "Up to date".into();
+                            d.detail = msg.clone();
+                            d.up_to_date_version = Some(ver.clone());
+                            d.log.push(msg);
+                        }
+                        true
+                    });
+                    return;
+                }
+                if let (Some(inst), Some(lat)) = (ver_check.installed, ver_check.latest) {
+                    let h_log = handle.clone();
+                    h_log.update_if(move |s, _| {
+                        if let Some(d) = s.tool_update_dialog.as_mut() {
+                            d.log.push(format!("Installed: {inst} -> Latest: {lat}"));
+                            return true;
+                        }
+                        false
+                    });
+                }
+            }
             let h_prog = handle.clone();
             let res = crate::tools::updater::update_tool(
                 tool_id,
                 &http,
                 root_opt.as_deref(),
-                move |frac, msg| {
+                cancel.clone(),
+                move |ev| {
                     h_prog.update_if(move |s, _| {
                         if let Some(d) = s.tool_update_dialog.as_mut() {
-                            d.progress = frac;
-                            d.status = msg;
+                            d.progress = ev.frac.clamp(0.0, 1.0);
+                            if !ev.step.is_empty() {
+                                d.step = ev.step;
+                            }
+                            if !ev.detail.is_empty() {
+                                d.detail = ev.detail;
+                            }
+                            if let Some(line) = ev.log_line {
+                                d.log.push(line);
+                                if d.log.len() > 400 {
+                                    let drop_n = d.log.len() - 400;
+                                    d.log.drain(0..drop_n);
+                                }
+                            }
                             return true;
                         }
                         false
@@ -4935,18 +6012,55 @@ impl AppState {
                 },
             )
             .await;
+            let py_detected = if tool_id == crate::tools::updater::ToolId::Rembg {
+                crate::tools::python_env::detect_rembg_python().map(|p| p.exe)
+            } else {
+                None
+            };
+            let yt_detected = if tool_id == crate::tools::updater::ToolId::YtDlp {
+                ytdlp::detect_ytdlp(root_opt.as_deref())
+            } else {
+                None
+            };
+            let ff_detected = if matches!(
+                tool_id,
+                crate::tools::updater::ToolId::Ffmpeg | crate::tools::updater::ToolId::Ffprobe
+            ) {
+                video_convert::detect_ffmpeg()
+            } else {
+                None
+            };
             handle.update_if(move |s, _| {
+                if let Some(exe) = py_detected {
+                    s.rmbg_python = Some(exe);
+                }
+                if let Some(yt) = yt_detected {
+                    s.yt_bin = Some(yt);
+                }
+                if let Some((ff, fp)) = ff_detected {
+                    s.vc_ffmpeg = Some(ff);
+                    s.vc_ffprobe = fp;
+                }
                 if let Some(d) = s.tool_update_dialog.as_mut() {
                     d.busy = false;
                     match res {
                         Ok(msg) => {
                             d.progress = 1.0;
-                            d.status = "Done".into();
+                            d.step = "Done".into();
+                            d.detail = msg.clone();
                             d.done_msg = Some(msg.clone());
                             s.show_toast(msg, false);
                         }
+                        Err(e) if e == "Cancelled" => {
+                            d.step = "Cancelled".into();
+                            d.detail = "Operation cancelled".into();
+                            d.log.push("Cancelled by user.".into());
+                        }
                         Err(e) => {
-                            d.status = "Update failed".into();
+                            d.step = "Failed".into();
+                            d.detail = "Check details below or copy the log".into();
+                            d.log.push(format!("ERROR: {e}"));
+                            d.log_open = true;
                             d.error = Some(e);
                         }
                     }
@@ -4955,6 +6069,44 @@ impl AppState {
                 true
             });
         });
+    }
+
+    pub fn cancel_tool_update(&mut self) {
+        if let Some(d) = self.tool_update_dialog.as_mut() {
+            d.cancel.store(true, Ordering::Relaxed);
+            d.detail = "Cancelling…".into();
+        }
+    }
+
+    pub fn retry_tool_update(&mut self) {
+        let Some(id) = self.tool_update_dialog.as_ref().map(|d| d.tool_id) else {
+            return;
+        };
+        if self.tool_update_dialog.as_ref().is_some_and(|d| d.busy) {
+            return;
+        }
+        self.tool_update_dialog = None;
+        self.start_tool_update(id);
+    }
+
+    pub fn copy_tool_update_log(&mut self) {
+        let Some(lines) = self.tool_update_dialog.as_ref().map(|d| {
+            let mut v = d.log.clone();
+            if let Some(e) = &d.error {
+                v.push(format!("ERROR: {e}"));
+            }
+            v.join("\r\n")
+        }) else {
+            return;
+        };
+        if lines.is_empty() {
+            return;
+        }
+        let _ = win32::copy_text_to_clipboard(&lines);
+        if let Some(d) = self.tool_update_dialog.as_mut() {
+            d.copied_at = Some(Instant::now());
+        }
+        self.show_toast("Log copied", false);
     }
 
     pub fn close_tool_update_dialog(&mut self) {
@@ -4966,5 +6118,6 @@ impl AppState {
             return;
         }
         self.tool_update_dialog = None;
+        self.sync_webview(self.route == Route::Browser);
     }
 }
